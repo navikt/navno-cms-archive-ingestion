@@ -1,0 +1,82 @@
+---
+apiVersion: nais.io/v1alpha1
+kind: Application
+metadata:
+  name: navno-cms-archive-ingestion
+  namespace: navno
+  labels:
+    team: navno
+spec:
+  image: {{image}}
+  # The revalidator proxy sends every event to port 3000 of the pod
+  port: 3000
+  liveness:
+    path: /internal/alive
+    initialDelay: 5
+  # Ready when the revalidator proxy has accepted a heartbeat from the pod (src/heartbeat.ts)
+  readiness:
+    path: /internal/ready
+    initialDelay: 5
+  prometheus:
+    enabled: true
+    path: /internal/metrics
+  observability:
+    autoInstrumentation:
+      enabled: true
+      runtime: nodejs
+  # One pod. No strategy is set, so a deploy is a rolling update: with one replica it starts the new pod first, and
+  # stops the old pod when the new one is ready. Both pods get the events in between.
+  replicas:
+    min: 1
+    max: 1
+  # The most Nais allows. A pod that gets SIGTERM captures the pages of the events it has received before it exits
+  terminationGracePeriodSeconds: 180
+  env:
+    # The proxy sends the events to the IP address in the `address` parameter of the heartbeat
+    - name: POD_IP
+      valueFrom:
+        fieldRef:
+          fieldPath: status.podIP
+    - name: REVALIDATOR_PROXY_ORIGIN
+      value: http://{{revalidatorProxyApp}}
+    - name: SITE_ORIGIN
+      value: {{siteOrigin}}
+  {{#if publicOrigin}}
+    - name: PUBLIC_ORIGIN
+      value: {{publicOrigin}}
+  {{/if}}
+    - name: BUCKET_NAME
+      value: {{bucketName}}
+  # SERVICE_SECRET, which every heartbeat and every event has
+  envFrom:
+    - secret: {{secret}}
+  # The OpenSearch instance of the archive. It isn't defined in this repository, and has to exist in each environment
+  # the app is deployed to. Nais sets OPEN_SEARCH_URI, OPEN_SEARCH_USERNAME and OPEN_SEARCH_PASSWORD.
+  openSearch:
+    instance: cms-archive-prototype
+    access: readwrite
+  # Files, and page-backups go here
+  gcp:
+    buckets:
+      - name: {{bucketName}}
+  accessPolicy:
+    inbound:
+      rules:
+        - application: {{revalidatorProxyApp}}
+    outbound:
+      rules:
+        - application: {{revalidatorProxyApp}}
+      {{#if frontendApp}}
+        - application: {{frontendApp}}
+      {{/if}}
+      external:
+        - host: storage.googleapis.com
+      {{#each externalHosts as |host|}}
+        - host: {{host}}
+      {{/each}}
+  resources:
+    limits:
+      memory: 512Mi
+    requests:
+      cpu: 50m
+      memory: 256Mi

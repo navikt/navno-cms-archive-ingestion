@@ -1,0 +1,32 @@
+# The pages that `pnpm dev:ingest` captures into captures/dev, for working on src/archive.css.
+# One URL on each line. A line that starts with # is a comment. All URLs must be www.nav.no.
+
+# The front page: links around a title and a description
+https://www.nav.no/
+
+# A product page with a side menu: headings, lists, accordions (<details>) and a video placeholder
+https://www.nav.no/aap
+
+# A long product page: tables, lists, two video placeholders and links to files
+https://www.nav.no/barnebidrag
+
+# A situation page: image placeholders and cards
+https://www.nav.no/syn
+
+# An office page: opening hours in a table, addresses and image placeholders
+https://www.nav.no/kontor/nav-nittedal
+
+# An overview page
+https://www.nav.no/utbetalingsdatoer
+
+# A step before a form
+https://www.nav.no/start/soknad-aap
+
+# A long page of text in English
+https://www.nav.no/personvern/en
+
+# Statistics: a table that is wider than the page, with its title in the <caption>
+https://www.nav.no/no/nav-og-samfunn/statistikk/arbeidssokere-og-stillinger-statistikk/ekstra-stor-tabell/tabell-8.personer-med-avgang-fra-status-nedsatt-arbeidsevne-som-6-maneder-senere-var-registrert-som-arbeidstaker.201901-til-202003.antall-og-prosent
+
+# Statistics: an article that is a list of links to PDF and Excel files
+https://www.nav.no/no/nav-og-samfunn/statistikk/arbeidssokere-og-stillinger-statistikk/relatert-informasjon/stonader-til-arbeidssokere45

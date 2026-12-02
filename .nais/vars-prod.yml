@@ -1,0 +1,8 @@
+revalidatorProxyApp: nav-enonicxp-frontend-revalidator-proxy
+secret: nav-enonicxp
+# The pages and their files are fetched the way a visitor gets them
+siteOrigin: https://www.nav.no
+externalHosts:
+  - www.nav.no
+# The name of a bucket has to be unique in all of Google Cloud
+bucketName: navno-cms-archive-ingestion-prod

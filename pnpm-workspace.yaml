@@ -1,0 +1,6 @@
+minimumReleaseAge: 4320
+# Packages we publish ourselves: Nav's on GitHub Packages, and @itsy's on npm
+minimumReleaseAgeExclude: ['@navikt/*', '@itsy/*']
+# lefthook's install script puts the git hooks in place (lefthook.yml)
+allowBuilds:
+  lefthook: true

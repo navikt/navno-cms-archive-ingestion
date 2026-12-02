@@ -1,0 +1,6 @@
+.DS_Store
+/.idea/
+/node_modules/
+.env
+# Where the CLI and `pnpm dev` write what they capture
+/captures

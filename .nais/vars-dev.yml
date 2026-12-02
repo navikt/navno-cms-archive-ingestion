@@ -1,0 +1,18 @@
+revalidatorProxyApp: nav-enonicxp-frontend-revalidator-proxy-dev1
+secret: nav-enonicxp-dev1
+# No public URL of the site in dev answers without a login, so the pages are fetched from the frontend inside the
+# cluster
+siteOrigin: http://nav-enonicxp-frontend-dev1
+frontendApp: nav-enonicxp-frontend-dev1
+# The origin that XP gives the pages in the sitemap in dev (frontendOrigins in nav-enonicxp's constants.ts)
+publicOrigin: https://www.ekstern.dev.nav.no
+# XP in dev. The files are fetched from the frontend too, and outside prod it redirects the URL of a file to XP
+# (path-validation-middleware.ts in nav-enonicxp-frontend).
+externalHosts:
+  - www.dev.nav.no
+# The name of a bucket has to be unique in all of Google Cloud
+bucketName: navno-cms-archive-ingestion-dev
+# XP's services in dev, which the replay calls (.nais/replay.yml)
+xpHost: www.dev.nav.no
+# The bucket of the replay's test archive (.nais/replay.yml). It is not the app's bucket.
+replayBucketName: navno-cms-archive-replay-test-dev

@@ -1,0 +1,75 @@
+# Alerts for four failures that nobody is otherwise notified of: the proxy has accepted no heartbeat from the pod, no
+# event arrives, the nightly full sweep doesn't complete, and captures fail.
+# No double curly braces in this file, not even in comments: nais deploy templates every resource with Handlebars.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: navno-cms-archive-ingestion-alerts
+  namespace: navno
+  labels:
+    team: navno
+spec:
+  groups:
+    - name: navno-cms-archive-ingestion
+      rules:
+        # The revalidator proxy sends events only to pods that have sent it a heartbeat in the last 10 seconds. When
+        # there is none, the proxy logs no error. max() takes the latest heartbeat of any pod, so the pod that is being
+        # stopped in a deploy doesn't fire the alert. "or vector(0)" gives 0 when no pod is scraped, and a pod whose
+        # heartbeat has never been accepted exports 0.
+        - alert: NavnoCmsArchiveIngestionNotRegistered
+          expr: time() - (max(navno_cms_archive_ingestion_heartbeat_last_accepted_timestamp_seconds) or vector(0)) > 60
+          for: 2m
+          annotations:
+            summary: The revalidator proxy has not accepted a heartbeat from navno-cms-archive-ingestion for over a minute
+            consequence: The archive gets no events from XP. Pages that change are not captured until the full sweep at 02:00.
+            action: Check that the pod runs and that the proxy runs. The log line "The revalidator proxy did not accept the heartbeat" has the reason. The reason "The proxy answered 401" means that SERVICE_SECRET is not the secret of the proxy. The reason "The operation was aborted due to timeout" means that the accessPolicy of this app or of the proxy does not allow the request.
+          labels:
+            namespace: navno
+            severity: warning
+
+        # A paths event comes each time something is published in XP: dozens on a working day, by the alerts of the
+        # proxy (.nais/alerts.yml in nav-enonicxp-frontend-revalidator-proxy). None for 4 hours of a working day means
+        # that the events don't reach the pod although its heartbeats are accepted, for example because the
+        # accessPolicy of the proxy has this app under inbound and not under outbound. hour() and day_of_week() are
+        # UTC: 10 to 15 is 11 to 16 Norwegian time in winter and 12 to 17 in summer. It also fires on a public holiday
+        # that is a weekday. "or vector(0)" gives 0 when no pod is scraped.
+        - alert: NavnoCmsArchiveIngestionNoEvents
+          expr: |
+            (sum(increase(navno_cms_archive_ingestion_events_total[4h])) or vector(0)) == 0
+            and on() hour() >= 10 and on() hour() < 15
+            and on() day_of_week() >= 1 and on() day_of_week() <= 5
+          for: 30m
+          annotations:
+            summary: navno-cms-archive-ingestion has received no event from XP for 4 hours of a working day
+            consequence: Pages that change are not captured until the full sweep at 02:00.
+            action: Publish something in XP, and check that the proxy logs "Sent invalidation request" and that this app logs "Paths event received". If the proxy logs "Request to http://<pod IP>:3000/invalidate failed", its accessPolicy does not allow it to call this app. If the proxy logs nothing, XP does not reach the proxy.
+          labels:
+            namespace: navno
+            severity: warning
+
+        # The gauge is 0 in a pod that has not completed a full sweep itself. max_over_time takes the highest value that
+        # any pod has had in the last 3 days, also a pod that is gone. A restart therefore doesn't fire the alert, and
+        # doesn't hide that the full sweeps have stopped. "or vector(0)" gives 0 when no pod was scraped in that time.
+        # After the very first deploy it fires until the first full sweep is completed.
+        - alert: NavnoCmsArchiveIngestionNoFullSweep
+          expr: time() - (max(max_over_time(navno_cms_archive_ingestion_full_sweep_last_completed_timestamp_seconds[3d])) or vector(0)) > 2 * 86400
+          for: 1h
+          annotations:
+            summary: navno-cms-archive-ingestion has not completed a full sweep for 2 days
+            consequence: A change that no event reported is not in the archive. That includes pages that were unpublished while the app got no events.
+            action: Check the logs for "Full sweep failed". Its reason is "<sitemap URL> answered <status>" when the sitemap failed, and "OpenSearch answered <status> for <request>" when OpenSearch failed. The reasons "fetch failed" and "The operation was aborted due to timeout" can be either. A restart of the pod continues the sweep.
+          labels:
+            namespace: navno
+            severity: warning
+
+        # A capture counts as failed when the page could not be fetched or stored in three attempts
+        - alert: NavnoCmsArchiveIngestionCapturesFailing
+          expr: sum(increase(navno_cms_archive_ingestion_captures_total{result="failed"}[1h])) > 20
+          for: 15m
+          annotations:
+            summary: More than 20 captures have failed in navno-cms-archive-ingestion in the last hour
+            consequence: The changes to those pages are not in the archive. The next full sweep captures them, if it can.
+            action: The log line "Could not capture" has the page and the reason. A reason such as "https://www.nav.no/aap answered 503" means that the site failed. A reason that starts with "OpenSearch answered" or "The bucket" means that the storage failed.
+          labels:
+            namespace: navno
+            severity: warning

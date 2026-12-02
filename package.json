@@ -1,0 +1,56 @@
+{
+	"name": "navno-cms-archive-ingestion",
+	"version": "0.0.0",
+	"private": true,
+	"description": "Captures nav.no pages when they change, and stores them in the CMS archive",
+	"license": "MIT",
+	"type": "module",
+	"exports": {
+		"./parser": "./src/parser.ts",
+		"./ingest": "./src/ingest.ts",
+		"./archive.css": "./src/archive.css"
+	},
+	"scripts": {
+		"cli": "node src/cli.ts",
+		"dev": "node --env-file=.env.development --watch src/main.ts",
+		"dev:ingest": "rm -rf captures/dev && grep -v '^#' dev-pages.txt | xargs node src/cli.ts capture --out captures/dev --no-files --capture-delay 0",
+		"format": "oxfmt",
+		"lint": "oxfmt --check && oxlint && tsc --noEmit",
+		"replay": "node src/replay/run.ts",
+		"start": "node src/main.ts",
+		"test": "node --env-file=.env.test --conditions=development --test \"test/**/*.test.ts\""
+	},
+	"dependencies": {
+		"@hono/node-server": "2.1.6",
+		"@itsy/html": "1.2.0",
+		"@navikt/navno-logger": "1.2.0",
+		"@navikt/navno-server": "1.0.0",
+		"@prometheus-io/client": "0.16.1",
+		"croner": "11.0.0",
+		"hono": "4.13.17",
+		"p-queue": "10.0.0",
+		"p-retry": "9.0.0",
+		"parse5": "8.1.1",
+		"zod": "4.6.7"
+	},
+	"devDependencies": {
+		"@types/node": "26.6.5",
+		"lefthook": "2.2.2",
+		"oxfmt": "0.78.0",
+		"oxlint": "1.93.0",
+		"oxlint-tsgolint": "7.0.2007",
+		"pino-pretty": "13.2.0",
+		"typescript": "6.0.3"
+	},
+	"devEngines": {
+		"runtime": {
+			"name": "node",
+			"version": "26.13.0",
+			"onFail": "download"
+		}
+	},
+	"engines": {
+		"node": "26"
+	},
+	"packageManager": "pnpm@12.18.0+sha512.9d7882d5dc82147ecfc4e062aa34834e0ad0296710a1837a1115ae012127d36b7109e321ac1598a1dd0a65597681b1e99917e12ed0d749eae91187943363beb3"
+}

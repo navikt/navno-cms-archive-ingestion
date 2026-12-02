@@ -1,0 +1,172 @@
+// node:test's test() returns a promise the runner tracks itself
+/* oxlint-disable typescript/no-floating-promises */
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { describe, test } from 'node:test';
+import { indexNodes } from '../../src/replay/nodeIndex.ts';
+import { attachmentOf, createVersionedFileFetcher } from '../../src/replay/versionedFiles.ts';
+import { createXpClient } from '../../src/replay/xpClient.ts';
+import { fakeXp, FILE, linkTo, RENDER, SECRET, XP, type FakeContent } from './fakeXp.ts';
+
+const JANUARY = '2026-01-01T00:00:00.000Z';
+const FEBRUARY = '2026-02-01T00:00:00.000Z';
+const MARCH = '2026-03-01T00:00:00.000Z';
+
+const sha1 = (text: string) => createHash('sha1').update(text).digest('hex');
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+
+// A file with a version from 1 January and one from 1 March
+const spreadsheet = (locales = ['no']): FakeContent => ({
+	id: FILE,
+	type: 'media:spreadsheet',
+	locales,
+	fileName: 'tall.xlsx',
+	mediaType: 'application/vnd.ms-excel',
+	versions: [
+		{ id: 'm1', time: JANUARY, bytes: 'Tall fra januar' },
+		{ id: 'm2', time: MARCH, bytes: 'Tall fra mars' },
+	],
+});
+
+const fetcherFor = (contents: FakeContent[]) => {
+	const xp = fakeXp(contents);
+	const client = createXpClient({ origin: XP, renderUrl: RENDER, secret: SECRET, fetch: xp.fetch, retries: 0 });
+	const nodes = indexNodes(
+		contents.flatMap(({ id, type, locales = ['no'] }) => locales.map((locale) => ({ id, locale, type }))),
+		'no'
+	);
+	return { xp, fetchFileAsOf: createVersionedFileFetcher({ xp: client, nodes }) };
+};
+
+describe('attachmentOf', () => {
+	test('reads the content id and the fingerprint from the URL of an attachment, with inline or download', () => {
+		assert.deepEqual(
+			attachmentOf('https://www.nav.no/_/attachment/download/dd43500e-b26c-4b88-bdaf-1038b63c7ef4:17abb518/tall.xlsx'),
+			{ id: 'dd43500e-b26c-4b88-bdaf-1038b63c7ef4', fingerprint: '17abb518' }
+		);
+		assert.deepEqual(
+			attachmentOf(
+				'https://www.dev.nav.no/_/attachment/inline/DD43500E-B26C-4B88-BDAF-1038B63C7EF4:17ABB518/tall%20i%20dag.xlsx?a=1'
+			),
+			{ id: 'dd43500e-b26c-4b88-bdaf-1038b63c7ef4', fingerprint: '17abb518' }
+		);
+	});
+
+	test('reads them from the URL of an attachment in another layer, which has the locale after /_/', () => {
+		assert.deepEqual(
+			attachmentOf('https://www.nav.no/_/en/attachment/inline/a0c97ea9-2c95-44c5-bb6c-8628d25207b6:a1bad08d/liste.pdf'),
+			{ id: 'a0c97ea9-2c95-44c5-bb6c-8628d25207b6', fingerprint: 'a1bad08d' }
+		);
+	});
+
+	test('returns undefined for a URL that is not an attachment in XP, has no fingerprint, or is not a URL', () => {
+		assert.equal(attachmentOf('https://www.nav.no/tall.xlsx'), undefined);
+		assert.equal(
+			attachmentOf('https://www.nav.no/_/attachment/inline/dd43500e-b26c-4b88-bdaf-1038b63c7ef4/tall.xlsx'),
+			undefined
+		);
+		assert.equal(
+			attachmentOf('https://www.nav.no/_/image/dd43500e-b26c-4b88-bdaf-1038b63c7ef4:17abb518/width-768/a.png'),
+			undefined
+		);
+		assert.equal(attachmentOf('ikke en URL'), undefined);
+		// The path of an attachment in the query string of another URL
+		assert.equal(
+			attachmentOf(
+				'https://example.com/vis?fil=https://www.nav.no/_/attachment/download/dd43500e-b26c-4b88-bdaf-1038b63c7ef4:17abb518/tall.xlsx'
+			),
+			undefined
+		);
+	});
+});
+
+describe('fetching a file as it was at a time', () => {
+	test('fetches the version that was the published one at the time, and returns its bytes, SHA-256 and media type', async () => {
+		const { fetchFileAsOf, xp } = fetcherFor([spreadsheet()]);
+
+		const inFebruary = await fetchFileAsOf('no', FEBRUARY)(linkTo(FILE, 'Tall fra januar', 'tall.xlsx'));
+		const inMarch = await fetchFileAsOf('no', MARCH)(linkTo(FILE, 'Tall fra mars', 'tall.xlsx'));
+
+		assert.deepEqual(inFebruary, {
+			bytes: new Uint8Array(Buffer.from('Tall fra januar')),
+			sha256: sha256('Tall fra januar'),
+			mediaType: 'application/vnd.ms-excel',
+		});
+		assert.equal(Buffer.from(inMarch.bytes).toString(), 'Tall fra mars');
+		assert.deepEqual(
+			xp.requestsTo('attachment').map(({ params }) => params),
+			[
+				{ id: FILE, locale: 'no', versionId: 'm1' },
+				{ id: FILE, locale: 'no', versionId: 'm2' },
+			]
+		);
+	});
+
+	test('rejects when the bytes are not the ones the fingerprint in the link is made from', async () => {
+		const { fetchFileAsOf } = fetcherFor([spreadsheet()]);
+
+		// The link has the fingerprint of the file from March, and the time is in February
+		await assert.rejects(fetchFileAsOf('no', FEBRUARY)(linkTo(FILE, 'Tall fra mars', 'tall.xlsx')), {
+			message: `The link has the fingerprint ${sha1('Tall fra mars')}, and the version of the file from ${JANUARY} has ${sha1('Tall fra januar')}`,
+		});
+	});
+
+	// Found by the third run against XP, on 2026-12-01. A page had one version, from 2019-12-01T19:46:03.057Z, and XP
+	// had no version from that time or earlier of any of the six files that the page links to.
+	test('fetches the oldest version when every version that XP has of the file is from after the time', async () => {
+		const { fetchFileAsOf, xp } = fetcherFor([spreadsheet()]);
+
+		const file = await fetchFileAsOf('no', '2025-06-01T00:00:00.000Z')(linkTo(FILE, 'Tall fra januar'));
+
+		assert.equal(Buffer.from(file.bytes).toString(), 'Tall fra januar');
+		assert.deepEqual(
+			xp.requestsTo('attachment').map(({ params }) => params.versionId),
+			['m1']
+		);
+	});
+
+	test('rejects when the oldest version is not the file that the link has the fingerprint of', async () => {
+		const { fetchFileAsOf } = fetcherFor([spreadsheet()]);
+
+		await assert.rejects(fetchFileAsOf('no', '2025-06-01T00:00:00.000Z')(linkTo(FILE, 'Tall fra mars')), {
+			message: `The link has the fingerprint ${sha1('Tall fra mars')}, and the version of the file from ${JANUARY} has ${sha1('Tall fra januar')}`,
+		});
+	});
+
+	test('rejects when XP lists no version of the file', async () => {
+		const { fetchFileAsOf, xp } = fetcherFor([]);
+
+		await assert.rejects(fetchFileAsOf('no', MARCH)(linkTo(FILE, 'Tall fra januar')), {
+			message: 'XP lists no version of the file',
+		});
+		assert.equal(xp.requestsTo('attachment').length, 0);
+	});
+
+	test('rejects for a URL that is not an attachment in XP, without asking XP', async () => {
+		const { fetchFileAsOf, xp } = fetcherFor([spreadsheet()]);
+
+		await assert.rejects(fetchFileAsOf('no', MARCH)('https://www.nav.no/tall.xlsx'), {
+			message: 'https://www.nav.no/tall.xlsx is not an attachment in XP',
+		});
+		assert.deepEqual(xp.requests, []);
+	});
+
+	test('asks XP for the versions of a file once, for any number of pages and times', async () => {
+		const { fetchFileAsOf, xp } = fetcherFor([spreadsheet()]);
+
+		await fetchFileAsOf('no', FEBRUARY)(linkTo(FILE, 'Tall fra januar'));
+		await fetchFileAsOf('no', MARCH)(linkTo(FILE, 'Tall fra mars'));
+
+		assert.equal(xp.requestsTo('content').length, 1);
+	});
+
+	test('reads the versions in the layer of the page when the file is localized there, and in the default layer when not', async () => {
+		const notLocalized = fetcherFor([spreadsheet(['no'])]);
+		await notLocalized.fetchFileAsOf('en', FEBRUARY)(linkTo(FILE, 'Tall fra januar'));
+		assert.equal(notLocalized.xp.requestsTo('content')[0]?.params.locale, 'no');
+
+		const localized = fetcherFor([spreadsheet(['no', 'en'])]);
+		await localized.fetchFileAsOf('en', FEBRUARY)(linkTo(FILE, 'Tall fra januar'));
+		assert.equal(localized.xp.requestsTo('content')[0]?.params.locale, 'en');
+	});
+});

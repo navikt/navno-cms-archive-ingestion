@@ -1,0 +1,30 @@
+# Started by hand. Add `push: { branches: [main] }` under `on` when every merge to main should go to prod.
+name: Deploy to prod
+on: workflow_dispatch
+
+jobs:
+  build:
+    uses: navikt/navno-ci/.github/workflows/node-build.yml@v1
+    permissions: { contents: read, id-token: write }
+    with:
+      image-suffix: prod
+    secrets: inherit
+
+  deploy:
+    needs: build
+    uses: navikt/navno-ci/.github/workflows/nais-deploy.yml@v1
+    permissions: { contents: read, id-token: write }
+    with:
+      cluster: prod-gcp
+      resource: .nais/config.yml
+      vars: .nais/vars-prod.yml
+      var: image=${{ needs.build.outputs.image }}
+
+  # Prod only, so dev doesn't page the team channel
+  alerts:
+    needs: deploy
+    uses: navikt/navno-ci/.github/workflows/nais-deploy.yml@v1
+    permissions: { contents: read, id-token: write }
+    with:
+      cluster: prod-gcp
+      resource: .nais/alerts.yml

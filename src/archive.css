@@ -1,0 +1,597 @@
+/*
+ * The stylesheet for archived pages. Every archived page is shown with this one file.
+ *
+ * An archived page has no classes, so every selector here is a tag name or an attribute. The stylesheet is written
+ * for a page shown on its own: in a file, or in an iframe in the archive viewer.
+ *
+ * Every colour and size is an Aksel token, with the value that token has in Aksel 8 as the fallback:
+ * `var(--ax-text-neutral, #202733)`. If Aksel's stylesheet is loaded too, the page follows Aksel, including its dark
+ * theme. If not, the page looks the same as it would with Aksel 8.
+ *
+ * The font is Source Sans 3, which the stylesheet loads from Nav's CDN with the `@font-face` rules below.
+ */
+
+/*
+ * Source Sans 3, the font of nav.no, from Nav's CDN. These are the eight rules that Aksel and the decorator have for
+ * the font: one file for each style, upright or italic, and for each set of characters. A browser downloads a file
+ * only when the page has text in that style with a character in its `unicode-range`. A page in Norwegian downloads
+ * `SourceSans3-normal.woff2`, and `SourceSans3-italic.woff2` if it has text in italics. One file has every weight
+ * from 400 to 650.
+ */
+@font-face {
+	font-family: 'Source Sans 3';
+	font-style: normal;
+	font-weight: 400 650;
+	font-display: swap;
+	src: url('https://cdn.nav.no/aksel/fonts/SourceSans3-normal.woff2') format('woff2');
+	unicode-range:
+		U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+2074,
+		U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+	font-family: 'Source Sans 3';
+	font-style: normal;
+	font-weight: 400 650;
+	font-display: swap;
+	src: url('https://cdn.nav.no/aksel/fonts/SourceSans3-normal-latin_ext.woff2') format('woff2');
+	unicode-range:
+		U+0100-02AF, U+0304, U+0308, U+0329, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113,
+		U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+	font-family: 'Source Sans 3';
+	font-style: normal;
+	font-weight: 400 650;
+	font-display: swap;
+	src: url('https://cdn.nav.no/aksel/fonts/SourceSans3-normal-cyrillic.woff2') format('woff2');
+	unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
+@font-face {
+	font-family: 'Source Sans 3';
+	font-style: normal;
+	font-weight: 400 650;
+	font-display: swap;
+	src: url('https://cdn.nav.no/aksel/fonts/SourceSans3-normal-cyrillic_ext.woff2') format('woff2');
+	unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+}
+
+@font-face {
+	font-family: 'Source Sans 3';
+	font-style: italic;
+	font-weight: 400 650;
+	font-display: swap;
+	src: url('https://cdn.nav.no/aksel/fonts/SourceSans3-italic.woff2') format('woff2');
+	unicode-range:
+		U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+2074,
+		U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+	font-family: 'Source Sans 3';
+	font-style: italic;
+	font-weight: 400 650;
+	font-display: swap;
+	src: url('https://cdn.nav.no/aksel/fonts/SourceSans3-italic-latin_ext.woff2') format('woff2');
+	unicode-range:
+		U+0100-02AF, U+0304, U+0308, U+0329, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113,
+		U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+	font-family: 'Source Sans 3';
+	font-style: italic;
+	font-weight: 400 650;
+	font-display: swap;
+	src: url('https://cdn.nav.no/aksel/fonts/SourceSans3-italic-cyrillic.woff2') format('woff2');
+	unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
+@font-face {
+	font-family: 'Source Sans 3';
+	font-style: italic;
+	font-weight: 400 650;
+	font-display: swap;
+	src: url('https://cdn.nav.no/aksel/fonts/SourceSans3-italic-cyrillic_ext.woff2') format('woff2');
+	unicode-range: U+0460-052F, U+1C80-1C88, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;
+}
+
+:root {
+	--archive-font: var(--ax-font-family, 'Source Sans 3', 'Source Sans Pro', Arial, sans-serif);
+	--archive-text: var(--ax-text-neutral, #202733);
+	--archive-subtle: var(--ax-text-neutral-subtle, #49515e);
+	--archive-link: var(--ax-text-accent-subtle, #0056b4);
+	--archive-bg: var(--ax-bg-default, #fff);
+	--archive-soft: var(--ax-bg-neutral-soft, #f5f6f7);
+	--archive-accent-soft: var(--ax-bg-accent-soft, #f1f7ff);
+	--archive-border: var(--ax-border-neutral-subtle, #cfd3d8);
+	--archive-strong-border: var(--ax-border-neutral, #6f7785);
+	--archive-radius: var(--ax-radius-8, 8px);
+}
+
+/* Dark mode without Aksel. Only the fallback values change: when Aksel's stylesheet is loaded, its theme sets the tokens. */
+@media (prefers-color-scheme: dark) {
+	:root {
+		--archive-text: var(--ax-text-neutral, #e9ebf0);
+		--archive-subtle: var(--ax-text-neutral-subtle, #b9bfca);
+		--archive-link: var(--ax-text-accent-subtle, #8fc1ff);
+		--archive-bg: var(--ax-bg-default, #14181f);
+		--archive-soft: var(--ax-bg-neutral-soft, #1e242d);
+		--archive-accent-soft: var(--ax-bg-accent-soft, #17263b);
+		--archive-border: var(--ax-border-neutral-subtle, #3b4350);
+		--archive-strong-border: var(--ax-border-neutral, #8a93a3);
+	}
+}
+
+body {
+	margin: 0;
+	background: var(--archive-bg);
+	color: var(--archive-text);
+	font-family: var(--archive-font);
+	font-size: 1.125rem;
+	line-height: 1.5;
+	overflow-wrap: break-word;
+	-webkit-text-size-adjust: 100%;
+}
+
+main {
+	max-width: 46rem;
+	margin: 0 auto;
+	padding: 2rem 1.25rem 4rem;
+}
+
+/* Headings */
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+	margin: 2.5rem 0 0.75rem;
+	font-weight: 600;
+	text-wrap: balance;
+}
+
+h1 {
+	margin-top: 0;
+	font-size: 2.5rem;
+	line-height: 3.25rem;
+}
+
+h2 {
+	font-size: 2rem;
+	line-height: 2.5rem;
+}
+
+h3 {
+	font-size: 1.75rem;
+	line-height: 2.25rem;
+}
+
+h4 {
+	font-size: 1.5rem;
+	line-height: 2rem;
+}
+
+h5 {
+	font-size: 1.25rem;
+	line-height: 1.75rem;
+}
+
+h6 {
+	font-size: 1.125rem;
+	line-height: 1.5rem;
+}
+
+:is(h1, h2, h3, h4, h5, h6) + :is(h2, h3, h4, h5, h6) {
+	margin-top: 1rem;
+}
+
+/* Text */
+
+p,
+ul,
+ol,
+dl,
+blockquote,
+figure,
+pre,
+table,
+details {
+	margin: 0 0 1.25rem;
+}
+
+ul,
+ol {
+	padding-left: 1.5rem;
+}
+
+li {
+	margin-bottom: 0.5rem;
+}
+
+li > :is(ul, ol) {
+	margin: 0.5rem 0 0;
+}
+
+li > p {
+	margin-bottom: 0.5rem;
+}
+
+a {
+	color: var(--archive-link);
+	text-decoration-thickness: 0.05em;
+	text-underline-offset: 0.1em;
+}
+
+a:hover {
+	text-decoration: none;
+}
+
+a:focus-visible {
+	outline: 3px solid var(--archive-text);
+	outline-offset: 3px;
+	border-radius: 1px;
+}
+
+/* A link with paragraphs in it is a card: `<a href="/aap"><p>AAP</p><p>Pengestøtte ved sykdom.</p></a>` */
+a:has(> p) {
+	display: block;
+	margin-bottom: 1.25rem;
+	padding: 1rem 1.25rem;
+	border: 1px solid var(--archive-border);
+	border-radius: var(--archive-radius);
+	text-decoration: none;
+}
+
+a:has(> p) > p {
+	margin: 0;
+	color: var(--archive-text);
+}
+
+a:has(> p) > p:first-child {
+	color: var(--archive-link);
+	font-weight: 600;
+	text-decoration: underline;
+}
+
+strong,
+b,
+dt {
+	font-weight: 600;
+}
+
+dd {
+	margin: 0 0 0.75rem;
+}
+
+time,
+small,
+figcaption {
+	color: var(--archive-subtle);
+}
+
+small,
+figcaption {
+	font-size: 1rem;
+}
+
+blockquote {
+	padding: 0.25rem 0 0.25rem 1.25rem;
+	border-left: 4px solid var(--archive-border);
+}
+
+blockquote > :last-child {
+	margin-bottom: 0;
+}
+
+hr {
+	margin: 2.5rem 0;
+	border: 0;
+	border-top: 1px solid var(--archive-border);
+}
+
+pre,
+code,
+kbd,
+samp {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	font-size: 0.9em;
+}
+
+pre {
+	padding: 1rem;
+	overflow-x: auto;
+	border-radius: var(--archive-radius);
+	background: var(--archive-soft);
+}
+
+summary {
+	font-weight: 600;
+	cursor: pointer;
+}
+
+/*
+ * The title of an accordion item is a heading inside the <summary>: `<summary><h3>Hvem kan få?</h3></summary>`.
+ * `display: inline` keeps the heading on the same line as the marker of the <summary>. The margin above and below the
+ * title is set on the <summary>, not on the heading.
+ */
+summary > :is(h1, h2, h3, h4, h5, h6) {
+	display: inline;
+	margin: 0;
+}
+
+details > summary {
+	margin: 1.5rem 0 0.75rem;
+}
+
+/* The element that the fragment of the URL points to, after a click on an in-page link such as `<a href="#hvem">` */
+:target {
+	scroll-margin-top: 1rem;
+	outline: 3px solid var(--archive-link);
+	outline-offset: 4px;
+	border-radius: 2px;
+}
+
+/* Landmarks */
+
+header {
+	margin-bottom: 1.5rem;
+}
+
+article > header > p:first-child,
+section > p:first-child:has(+ h1) {
+	margin-bottom: 0.25rem;
+	color: var(--archive-subtle);
+	font-size: 1rem;
+	font-weight: 600;
+	letter-spacing: 0.02em;
+	text-transform: uppercase;
+}
+
+section,
+article {
+	margin-bottom: 2rem;
+}
+
+nav,
+aside {
+	margin: 0 0 2rem;
+	padding: 1rem 1.25rem;
+	border-radius: var(--archive-radius);
+	font-size: 1rem;
+}
+
+nav {
+	background: var(--archive-soft);
+}
+
+aside {
+	border: 1px solid var(--archive-border);
+}
+
+/* Shows the `aria-label` of a menu as its title: `<nav aria-label="Innhold på siden">` */
+nav[aria-label]::before {
+	display: block;
+	margin-bottom: 0.5rem;
+	color: var(--archive-subtle);
+	content: attr(aria-label);
+	font-weight: 600;
+}
+
+nav :is(h2, h3, h4) {
+	margin: 0 0 0.5rem;
+	font-size: 1.125rem;
+	line-height: 1.5rem;
+}
+
+nav > :last-child,
+aside > :last-child,
+nav li:last-child {
+	margin-bottom: 0;
+}
+
+footer {
+	margin-top: 2.5rem;
+	padding-top: 1rem;
+	border-top: 1px solid var(--archive-border);
+	color: var(--archive-subtle);
+	font-size: 1rem;
+}
+
+address {
+	font-style: normal;
+}
+
+/* Tables. The statistics pages have wide tables, so a table that is wider than the page scrolls sideways. */
+
+table {
+	display: block;
+	max-width: 100%;
+	overflow-x: auto;
+	border-collapse: collapse;
+	font-size: 1rem;
+	font-variant-numeric: tabular-nums;
+}
+
+/*
+ * The title of a table. On a statistics page it has a heading in it, and sometimes a description:
+ * `<caption><h3>Tabell 1</h3><p>Sesongjusterte tall.</p></caption>`. As a block, the caption is as wide as the page.
+ * As a table caption, which it is by default, it would be as wide as the columns of the table, and a long title in a
+ * narrow table would break into many short lines.
+ */
+caption {
+	display: block;
+	padding-bottom: 0.5rem;
+	font-weight: 600;
+	text-align: left;
+}
+
+caption p {
+	font-weight: 400;
+}
+
+th,
+td {
+	padding: 0.5rem 0.75rem;
+	border-bottom: 1px solid var(--archive-border);
+	text-align: left;
+	vertical-align: top;
+}
+
+th {
+	font-weight: 600;
+}
+
+thead th {
+	border-bottom: 2px solid var(--archive-strong-border);
+	background: var(--archive-soft);
+}
+
+tbody tr:nth-child(even) {
+	background: var(--archive-soft);
+}
+
+/*
+ * A table with five or more columns holds numbers. Its cells don't wrap, because "844 769" broken over two lines
+ * looks like two numbers. The table scrolls sideways instead.
+ */
+table:has(tr > :nth-child(5)) td {
+	white-space: nowrap;
+}
+
+/*
+ * A media placeholder: `<span data-media="image">Sykefravær etter kjønn</span>`. Its text is the alt text or the title
+ * of the image, video or embed it replaces. It is empty if the page gave none.
+ */
+
+[data-media] {
+	display: inline-block;
+	padding: 0.125rem 0.625rem;
+	border: 1px dashed var(--archive-strong-border);
+	border-radius: var(--archive-radius);
+	background: var(--archive-soft);
+	color: var(--archive-subtle);
+	font-size: 1rem;
+}
+
+:is(main, article, section, aside, header, footer, figure, blockquote, details, div, li) > [data-media] {
+	display: block;
+	margin: 0 0 1.25rem;
+	padding: 1.5rem 1.25rem;
+	text-align: center;
+}
+
+figure > [data-media] {
+	margin-bottom: 0.5rem;
+}
+
+[data-media]::before {
+	font-weight: 600;
+}
+
+[data-media='image']::before {
+	content: 'Bilde';
+}
+
+[data-media='video']::before {
+	content: 'Video';
+}
+
+[data-media='audio']::before {
+	content: 'Lyd';
+}
+
+[data-media='embed']::before {
+	content: 'Innebygd innhold';
+}
+
+[data-media='image']:not(:empty)::before {
+	content: 'Bilde: ';
+}
+
+[data-media='video']:not(:empty)::before {
+	content: 'Video: ';
+}
+
+[data-media='audio']:not(:empty)::before {
+	content: 'Lyd: ';
+}
+
+[data-media='embed']:not(:empty)::before {
+	content: 'Innebygd innhold: ';
+}
+
+:lang(nn) [data-media='image']::before {
+	content: 'Bilete';
+}
+
+:lang(nn) [data-media='image']:not(:empty)::before {
+	content: 'Bilete: ';
+}
+
+:lang(en) [data-media='image']::before {
+	content: 'Image';
+}
+
+:lang(en) [data-media='image']:not(:empty)::before {
+	content: 'Image: ';
+}
+
+:lang(en) [data-media='audio']::before {
+	content: 'Audio';
+}
+
+:lang(en) [data-media='audio']:not(:empty)::before {
+	content: 'Audio: ';
+}
+
+:lang(en) [data-media='embed']::before {
+	content: 'Embedded content';
+}
+
+:lang(en) [data-media='embed']:not(:empty)::before {
+	content: 'Embedded content: ';
+}
+
+@media print {
+	main {
+		max-width: none;
+		padding: 0;
+	}
+
+	/*
+	 * A closed <details> is printed with its content, so that a printout or a PDF has the whole page. Chromium writes a
+	 * PDF with print media, unless the code that writes it has asked for screen media: `page.emulateMediaType('screen')`
+	 * in Puppeteer. This rule does not apply then, and the PDF has only what is shown on screen.
+	 *
+	 * `::details-content` is in Chrome and Edge from version 131, in Firefox from 143 and in Safari from 18.4.
+	 */
+	details::details-content {
+		content-visibility: visible;
+	}
+
+	/*
+	 * Nothing can be scrolled on paper, so the table doesn't scroll there. A table that is wider than the page is cut
+	 * off at the edge of the page.
+	 */
+	table {
+		overflow: visible;
+	}
+
+	:is(h1, h2, h3, h4, h5, h6) {
+		break-after: avoid;
+	}
+
+	tr,
+	[data-media] {
+		break-inside: avoid;
+	}
+
+	a {
+		color: inherit;
+	}
+}

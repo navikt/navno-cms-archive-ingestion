@@ -1,0 +1,80 @@
+---
+# Test runs of the replay (src/replay/), which stores the history that XP has in the archive. The job stores in a
+# test archive of its own: indices with the prefix replay-test-, and a bucket of its own. It is not part of the app
+# (AGENTS.md, "The replay on Nais").
+apiVersion: nais.io/v1
+kind: Naisjob
+metadata:
+  # A Naisjob can't have the name of an application in the same namespace
+  name: navno-cms-archive-replay
+  namespace: navno
+  labels:
+    team: navno
+spec:
+  # The image of the app, which runs src/main.ts
+  image: {{image}}
+  command:
+    - node
+    - src/replay/run.ts
+  # No schedule. Nais then makes a CronJob that is suspended, and starts one run of it each time the job is deployed
+  # with a change, such as a new image (monitorNaisjob() in naiserator). That run is named
+  # navno-cms-archive-replay-<the generation of the CronJob>. "Trigger run" on the job's page in Nais Console starts
+  # another. Neither waits for a run that is going: two runs at the same time replay the same pages, and a page stops
+  # in one of them when the other has stored a snapshot of it first.
+  #
+  # A run that fails is not started again. run.ts exits with code 1 when a single page could not be replayed, and the
+  # default of 6 would start the whole run again, from the listing of the content in XP.
+  backoffLimit: 0
+  # Most runs count as failed, for the same reason. The default keeps the pod and the log of the last one only.
+  failedJobsHistoryLimit: 3
+  env:
+    - name: XP_ORIGIN
+      value: https://{{xpHost}}
+    # The frontend inside the cluster. It has to have this job under accessPolicy.inbound.
+    - name: RENDER_URL
+      value: http://{{frontendApp}}/render-from-props
+    # The origin the pages have in public, read the same way as in the app, so that a replayed snapshot has the URL
+    # that the app gives the same page
+    - name: SITE_ORIGIN
+      value: {{siteOrigin}}
+  {{#if publicOrigin}}
+    - name: PUBLIC_ORIGIN
+      value: {{publicOrigin}}
+  {{/if}}
+    # The test archive. The prefix has to stay set. Without it, a run stores in the app's indices, and they would then
+    # list pages and files whose bytes are only in this bucket. The app takes a file that the archive lists as stored,
+    # and would never store it in its own bucket.
+    - name: BUCKET_NAME
+      value: {{replayBucketName}}
+    - name: REPLAY_INDEX_PREFIX
+      value: replay-test-
+    # Each deploy starts a run, and this keeps that run short. A run that is started in Nais Console has the variables
+    # that are set on the job's page there, until the next deploy. AGENTS.md lists every setting, under "The replay".
+    - name: REPLAY_MAX_PAGES
+      value: "20"
+  # SERVICE_SECRET, which XP and the frontend expect in the `secret` header
+  envFrom:
+    - secret: {{secret}}
+  # The instance of the app. Nais sets OPEN_SEARCH_URI, OPEN_SEARCH_USERNAME and OPEN_SEARCH_PASSWORD.
+  openSearch:
+    instance: cms-archive-prototype
+    access: readwrite
+  # The bucket of the test archive. Deleting the job leaves it, and the objects in it, because Nais keeps a bucket
+  # unless cascadingDelete is set.
+  gcp:
+    buckets:
+      - name: {{replayBucketName}}
+  accessPolicy:
+    outbound:
+      rules:
+        - application: {{frontendApp}}
+      external:
+        - host: {{xpHost}}
+        - host: storage.googleapis.com
+  # Not measured. A run replays one page at a time unless REPLAY_CONCURRENCY is set, and at most 16.
+  resources:
+    limits:
+      memory: 1Gi
+    requests:
+      cpu: 100m
+      memory: 512Mi
