@@ -27,6 +27,10 @@ spec:
   backoffLimit: 0
   # Most runs count as failed, for the same reason. The default keeps the pod and the log of the last one only.
   failedJobsHistoryLimit: 3
+  # The most Nais allows. A run that gets SIGTERM stops after the render that each page is on, stores the last line
+  # of its audit and exits. A render can take minutes when XP doesn't answer, so the replay ends the process itself
+  # 150 seconds after the signal (stopOnSignals() in src/replay/signals.ts). The default of 30 seconds is too short.
+  terminationGracePeriodSeconds: 180
   env:
     - name: XP_ORIGIN
       value: https://{{xpHost}}

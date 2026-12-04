@@ -248,6 +248,16 @@ Before the first page, the replay lists all the content of the layer in XP. That
 in dev, with or without `REPLAY_MAX_PAGES`. It logs `Listing the content of a layer in XP` after each answer from XP in
 that time.
 
+A page that takes longer than a minute logs `Replaying a page` once a minute, with the version it is on and how many
+versions it has. An office page with 3000 versions took six hours in dev.
+
+The replay stops at SIGTERM or Ctrl-C. It starts no new page, and each page that is being replayed stops after the
+render it is on. The run then ends as a run that stopped does: it logs `Replay ended` with the reason as `stopped`,
+stores the last line of its audit, and exits with code 1. A later run continues each page after its latest snapshot.
+While the run lists the content in XP, it stops after the answer it waits for, and logs `Replay failed` with the
+reason. If the replay has not stopped 150 seconds after the signal, it logs that and exits. A second Ctrl-C ends it at
+once.
+
 A run also stores an audit: a line for each page that it is done with, and a line for everything that it left out, with
 the reason. For a run into a directory, the audit is the file `replay-audit.jsonl` in that directory, with one JSON
 object on each line. The lines of a run come after the lines of the runs before it. These are the lines of a run of two

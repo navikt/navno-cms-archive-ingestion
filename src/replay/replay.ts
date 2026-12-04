@@ -74,6 +74,21 @@ export type ReplayOptions = {
 	audit?: Audit;
 	/** @default nothing is logged */
 	logger?: Logger;
+	/**
+	 * @default never
+	 * Stops the run. No page is started after it is aborted, and each page that is being replayed stops after the render
+	 * it is on. The run then ends as a run that stopped for another reason does: `stopped` in the report and in the
+	 * last line of the audit has the message of the reason of the abort. Aborted while XP lists its content, the run
+	 * rejects with that reason. `stopOnSignals()` makes a signal that is aborted at SIGTERM.
+	 */
+	signal?: AbortSignal;
+	/**
+	 * @default 60_000
+	 * How many milliseconds a page is replayed before it logs where it is. See `createPageReplayer()`.
+	 */
+	progressLogInterval?: number;
+	/** @default the system clock */
+	now?: () => Date;
 };
 
 /**
@@ -158,6 +173,9 @@ export const runReplay = async ({
 	progress,
 	audit = NO_AUDIT,
 	logger = SILENT_LOGGER,
+	signal,
+	progressLogInterval,
+	now,
 }: ReplayOptions): Promise<ReplayReport> => {
 	// The first thing the run does. A run that is killed while XP lists its content has then left a line.
 	await audit.record({
@@ -196,9 +214,12 @@ export const runReplay = async ({
 		// each answer from XP, so that the log shows what the replay is doing in that time.
 		const nodes: XpNode[] = [];
 		for (const locale of localesToList) {
+			signal?.throwIfAborted();
 			logger.info('Listing the content of a layer in XP', { locale });
 			// oxlint-disable-next-line no-await-in-loop -- one request to XP at a time
 			const listed = await xp.listNodes(locale, (count) => {
+				// A layer takes minutes, so the listing stops between two answers from XP
+				signal?.throwIfAborted();
 				logger.info('Listing the content of a layer in XP', { locale, listed: count });
 			});
 			for (const node of listed) nodes.push(node);
@@ -262,6 +283,9 @@ export const runReplay = async ({
 		skipFailedRenders,
 		audit,
 		logger,
+		...(signal ? { signal } : {}),
+		...(progressLogInterval === undefined ? {} : { progressLogInterval }),
+		...(now ? { now } : {}),
 	});
 
 	const queue = new PQueue({ concurrency });
@@ -348,11 +372,23 @@ export const runReplay = async ({
 		}
 	};
 
-	for (const [index, page] of pages.entries()) {
-		// `replayOne()` never rejects, and `add()` resolves when the queue has run it or dropped it
-		void queue.add(() => replayOne(page, index + 1));
+	// Stops the run when `signal` is aborted. The pages that have not started are taken out of the queue, and the
+	// pages that are running stop after the render they are on.
+	const stopRun = () => {
+		report.stopped ??= messageOf(signal?.reason);
+		queue.clear();
+	};
+	if (signal?.aborted) {
+		stopRun();
+	} else {
+		signal?.addEventListener('abort', stopRun, { once: true });
+		for (const [index, page] of pages.entries()) {
+			// `replayOne()` never rejects, and `add()` resolves when the queue has run it or dropped it
+			void queue.add(() => replayOne(page, index + 1));
+		}
 	}
 	await queue.onIdle();
+	signal?.removeEventListener('abort', stopRun);
 
 	if (report.stopped !== undefined) logger.error('Replay stopped', { reason: report.stopped });
 	await recordEnd({

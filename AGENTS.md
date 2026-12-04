@@ -136,6 +136,8 @@ The replay is in `src/replay/`:
 - `audit.ts`: `openAudit()`, `openAuditFile()` and `createOpenSearchAudit()`. The audit of a run: a line for each page
   that the run is done with, and a line for everything that it left out. The file starts with a table of the lines.
 - `cache.ts`: `cached()`. Keeps what was fetched from XP in memory for the next page.
+- `signals.ts`: `stopOnSignals()`. Returns an `AbortSignal` that stops the replay at SIGTERM or SIGINT, and ends the
+  process if the replay has not stopped 150 seconds later.
 
 `src/cli.ts` is the command line program. `src/archive.css` is the stylesheet for archived pages.
 
@@ -356,6 +358,19 @@ examples has the URL `https://www.nav.no/side`. The parser resolves every `href`
   first part of every hash, as in `1:80b704d8…`, so a hash made the old way never equals a hash made the new way.
   Raising it is needed only once the app is deployed and an archive has snapshots that must be kept. Until then
   the version stays at 1.
+- **The date a page was published or updated is not part of the content hash.** A line of the text that is only that
+  date is left out of the hash, and stays in the text and in the HTML: `<p>Telefon</p><p>Oppdatert 03.11.2026</p>` and
+  `<p>Telefon</p><p>Oppdatert 04.11.2026</p>` give the same hash. The date the page was updated is its `modifiedTime`,
+  which XP changes when it saves the page without a change. The archive records changes to the content, the content
+  that applies to a reader. The line has one of the forms that the frontend writes: `Publisert <date>`,
+  `Publisert <date> | Oppdatert <date>` or `Oppdatert <date>`, with `Published` and `Updated` on a page in English,
+  Ukrainian or Russian. A date is `06.08.2026`, `06/08/2026`, `6. august 2026` or `6. august`. It is matched by its
+  text, because only ArtikkelDato writes it in a `<time>`: `PageUpdatedInfo` and `ThemedPageHeader` write it in a
+  paragraph. A date in a sentence, and a line with more than the date, are kept in the hash:
+  `<p>Fristen er 06.08.2026.</p>` changes the hash when the date changes. Until 2026-12-04 the line was part of the
+  hash, and an office page that XP rewrote every hour got a snapshot for each day: about 270, where the text changed
+  three times. `HASH_VERSION` was not raised, because no archive in prod had snapshots. A page with such a line gets one
+  more snapshot at its next capture.
 - **`__NEXT_DATA__` is read for metadata only.** It gives the content type, the path and the dates of the page. The
   content is never read from it, and nothing from it is part of the content hash. The reason is that a frontend built on
   the App Router has no such script, and the archive must have the same content with or without it.
@@ -601,6 +616,20 @@ the tests only: XP in dev sent no time of a commit when they were written.
   asks XP for the versions of each page again, and leaves out every time that the archive already has.
 - **Everything the replay uses from outside is passed in as an option**, as in the ingester. Only `run.ts` reads the
   environment, with `parseReplayConfig()`. `src/env.ts` is not used, because it needs the variables of the app.
+- **A run stops at SIGTERM, after the render that each page is on.** `run.ts` gets an `AbortSignal` from
+  `stopOnSignals()`, and passes it to `runReplay()`. When it is aborted, no page is started, and each page that is
+  being replayed stops before its next version or its next render, with the outcome `stopped`. The run then ends as a
+  run that stopped for another reason does: `Replay ended` in the log with the reason as `stopped`, the last line of
+  the audit, and exit code 1. A later run continues each page after its latest snapshot. The replay has to handle the
+  signal itself. In the image it is process 1, and Linux ignores a signal that process 1 has no handler for. Until
+  2026-12-04 it had no handler. A run whose node was drained then went on replaying until it was killed, and its log
+  ended in the middle of the run. While the run lists the content in XP, it stops after the answer it waits for, and
+  rejects with the reason. A render can take minutes when XP doesn't answer, so `stopOnSignals()` ends the process
+  150 seconds after the signal, with a line in the log, if the replay has not stopped by then.
+- **A page that takes longer than a minute logs where it is, once a minute.** The line is `Replaying a page`, with
+  `atVersion`, `ofVersions` and the counts so far. It is checked after each render and after each version, with the
+  clock that `now` gives. Until 2026-12-04 a page logged nothing until it was done. Two office pages with 3000 versions
+  each took six hours on 2026-12-02, and on 2026-12-04 a run with only those two pages left looked as if it had hung.
 
 The settings are environment variables:
 
@@ -646,6 +675,9 @@ What the replay doesn't do:
   is not rendered as of a time between the two, the change is stored with the right time.
 - **A version that is not a page.** Content that was a link or a redirect in an earlier version has no render props or
   no public path for that version. Nothing is stored for it, so the archive has the version before it for that time.
+- **The versions of a page after the 3000 newest.** XP lists at most 3000 versions of content: see "Assumptions about
+  the frontend and XP". The history of a page with more versions starts at the oldest of the 3000. The audit has no line
+  for that, because XP doesn't say that it left versions out.
 - **Content that a page finds with a query, and content that refers to the page.** XP returns what a query finds as it
   is now: the products on an overview page, for example. An alert that is shown on a page refers to the page. The page
   doesn't refer to the alert, so the replay doesn't find a change to it.
@@ -765,6 +797,11 @@ of a Naisjob in nais/liberator, and its variables against `parseReplayConfig()`.
   not be replayed, and with the default of 6, Kubernetes would start the whole run again, from the listing of the
   content in XP. A pod that is evicted ends its run as well. `failedJobsHistoryLimit` is 3, because most runs count as
   failed, and the default keeps the pod and the log of the last one only.
+- **A pod that is stopped ends its run with a last line.** `terminationGracePeriodSeconds` is 180, the most Nais
+  allows, and the replay ends the process itself 150 seconds after SIGTERM. Kubernetes sends SIGTERM when the pod is
+  deleted, and when its node is drained, as two nodes were on 2026-12-04 during a run. Deleting the Job doesn't always
+  do that: on 2026-12-04 the Job of a run was deleted at about 06:30, and its pod went on replaying, with no signal,
+  until its node was removed at 10:05. To stop a run, delete its pod.
 - **Each run starts without the file of the pages that are done.** Each run is a pod of its own, and the file is in the
   temporary directory of the pod. A run asks XP for the versions of every page again, and stores nothing twice. The
   audit is not in the pod: it is in the index `replay-test-ingestion-replay-audit-v1`, and has the lines of every run.
@@ -903,8 +940,23 @@ repositories can change the behaviour, and break this app.
   `unpublishedTime` is the time of the next committed version, when that one has no `publish.from`. A version from
   before XP got layers has the id and the layer that the content had then, as `nodeId` and `locale`, and XP has to be
   asked for it with those. Its `publishFromTime` is its `publish.from`. Its `committedTime` is the time of its commit,
-  which XP sends from the change of 2026-12-03 in nav-enonicxp (`withCommittedTime()`). That change was not deployed
-  when this was written, and no answer from XP with a `committedTime` has been seen.
+  which XP sends from the change of 2026-12-03 in nav-enonicxp (`withCommittedTime()`). XP in dev sent it on
+  2026-12-04.
+- **XP lists at most 3000 versions of content, the newest ones.** `getNodeVersions()` in nav-enonicxp asks for at most
+  `MAX_VERSIONS_COUNT_TO_RETRIEVE`, which is 3000, and logs a warning in XP when the content has more. In dev, two
+  pages had 3000 versions in the replay on 2026-12-02, and every other page had fewer than 1000:
+  `/no/nav-og-samfunn/kontakt-nav/kontorer/nav-okonomi-stonad` and
+  `/no/nav-og-samfunn/kontakt-nav/kontorer/nav-utland-og-fellestjenester-oslo`. Both are of the type
+  `office-information`, and were rewritten by the import from NORG every hour, at ten past, from at least 2020-04-23
+  until August 2020, and then every day until January 2021. Since then they have had about one version a year. Read on
+  2026-12-04: the six versions from 14:10 to 19:10 on 2020-07-15 differ only in `_ts` and `modifiedTime`.
+  The oldest of the 3000 versions is from 2020-04-23, so the archive lacks the pages from 2020-03-07 to 2020-04-23.
+  The replay rendered all 3000 versions of each in six hours, and stored about 270 snapshots of each: about one for each
+  day of versions. The page shows `Publisert 07.03.2020 | Oppdatert <the date of modifiedTime>`, which was part of the
+  content hash until 2026-12-04, so the first version of each day had another hash. Apart from the date, the text
+  changed three times in the versions that were compared: `NAV` became `Nav`, the name lost its capitals, and a fax
+  number was removed. The replay still renders every version, because it can't tell from XP's list which versions
+  differ.
 - **A publish in XP makes a commit, and gives content that is online no new version.** This was read on 2026-12-03 in
   the source of XP 7.16.8, the version that nav-enonicxp builds with. It has not been seen in XP's data. A publish sets
   `publish.from` only on content that has none: content that is published for the first time, or again after an
@@ -1109,6 +1161,12 @@ snapshots that were made with the old rule can therefore be made again with the 
   seconds, and the test of it failed before that was corrected. A test fails for each of the 75. The fake XP makes a
   page for a time from the version that was saved last, as XP does. A replay that asks for a version as of a time after
   its next version was saved then stores the next version with a time before it was published, and a test fails.
+- On 2026-12-04, the same was done for stopping a run and for the line `Replaying a page`: 34 behaviours were removed,
+  one at a time, from `signals.ts`, `replay.ts` and `replayPage.ts`. One had no test that failed: the check before a
+  version. Without it, the check before a render stopped the page, but only after XP had been asked for the next
+  version and for what it uses. The test of it now checks that XP is not asked for that version. The handler in
+  `run.ts`, and the timer that doesn't keep the process going, are tested by `test/replay/run.test.ts`, which sends
+  SIGTERM to the process while it waits for a render.
 - A review of the first version found twelve bugs that its tests had missed. The bugs were in the handling of pages that
   move, of captures that run at the same time, and of titles built from several elements. Each bug now has a test that
   failed before the bug was fixed. Those tests follow the comment `Found by a review of the first version` in the test

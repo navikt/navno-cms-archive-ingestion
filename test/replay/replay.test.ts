@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { Progress } from '../../src/replay/progress.ts';
-import { FRAGMENT, OTHER_PAGE, PAGE, PAGE_TYPE, type FakeContent } from './fakeXp.ts';
+import { createXpClient } from '../../src/replay/xpClient.ts';
+import { FRAGMENT, OTHER_PAGE, PAGE, PAGE_TYPE, RENDER, SECRET, XP, type FakeContent } from './fakeXp.ts';
 import { replayLogger, setUp } from './setUp.ts';
 
 const JANUARY = '2026-01-01T00:00:00.000Z';
@@ -433,6 +434,239 @@ describe('the run as a whole', () => {
 		assert.equal(
 			twoAtATime.xp.requestsTo('content').filter(({ params }) => params.id === FRAGMENT && !params.versionId).length,
 			1
+		);
+	});
+});
+
+// A client for the fake XP of `setUp()` that calls `beforeRequest` with the URL of each request before it is sent
+const hookedClient = (xp: ReturnType<typeof setUp>['xp'], beforeRequest: (url: string) => void) =>
+	createXpClient({
+		origin: XP,
+		renderUrl: RENDER,
+		secret: SECRET,
+		retries: 0,
+		fetch: async (input, init) => {
+			beforeRequest(input instanceof Request ? input.url : String(input));
+			return xp.fetch(input, init);
+		},
+	});
+
+// A page at /aap with one version, from 1 January, that uses a fragment that was changed on 1 February, 1 March and
+// 1 April. The page is rendered four times.
+const pageWithFourRenders = (): FakeContent[] => [
+	page(PAGE, '/aap', { versions: [{ id: 'v1', time: JANUARY, html: `<h1>AAP</h1>{${FRAGMENT}}` }] }),
+	{
+		id: FRAGMENT,
+		type: 'portal:fragment',
+		versions: [
+			{ id: 'f1', time: '2025-12-01T00:00:00Z', html: '<p>Desember</p>' },
+			{ id: 'f2', time: FEBRUARY, html: '<p>Februar</p>' },
+			{ id: 'f3', time: '2026-03-01T00:00:00Z', html: '<p>Mars</p>' },
+			{ id: 'f4', time: '2026-04-01T00:00:00Z', html: '<p>April</p>' },
+		],
+	},
+];
+
+// The pod was drained on 2026-12-04, and its log ended in the middle of the run without a word about why
+describe('a run that is stopped with `signal`', () => {
+	const SIGTERM = 'The process got SIGTERM';
+
+	test('starts no new page, stops the page that is running after the render it is on, and ends with the reason', async () => {
+		const { replay, xp, audit, pageLines, history } = setUp([
+			page(PAGE, '/aap', {
+				versions: [
+					{ id: 'v1', time: JANUARY, html: '<p>Januar</p>' },
+					{ id: 'v2', time: FEBRUARY, html: '<p>Februar</p>' },
+					{ id: 'v3', time: '2026-03-01T00:00:00Z', html: '<p>Mars</p>' },
+				],
+			}),
+			page(OTHER_PAGE, '/dagpenger'),
+			page(THIRD_PAGE, '/sykepenger'),
+		]);
+		const controller = new AbortController();
+		let renders = 0;
+		const client = hookedClient(xp, (url) => {
+			// The signal comes while the second version is being rendered
+			if (url === RENDER && ++renders === 2) controller.abort(new Error(SIGTERM));
+		});
+
+		const report = await replay({ xp: client, signal: controller.signal });
+
+		// The render that was going on was stored, and the third version was not rendered, nor asked XP for
+		assert.equal(xp.requestsTo('render').length, 2);
+		assert.equal(history(`${PAGE}:no`).length, 2);
+		assert.ok(!xp.requestsTo('content').some(({ params }) => params.versionId === 'v3'));
+		// The two other pages were not started
+		assert.ok(xp.requestsTo('content').every(({ params }) => params.id === PAGE));
+		assert.equal(report.stopped, SIGTERM);
+		assert.equal(report.failed, 1);
+		assert.equal(report.replayed, 0);
+		assert.deepEqual(
+			pageLines().map(({ key, outcome, detail, stored }) => ({ key, outcome, detail, stored })),
+			[
+				{
+					key: `${PAGE}:no`,
+					outcome: 'stopped',
+					detail: `The run was stopped before the page was done: ${SIGTERM}`,
+					stored: 2,
+				},
+			]
+		);
+		assert.deepEqual(audit.lines.at(-1), { kind: 'run-ended', ...report, notStarted: 2 });
+	});
+
+	test('stops a page between two renders of the same version', async () => {
+		const { replay, xp, history } = setUp(pageWithFourRenders());
+		const controller = new AbortController();
+		let renders = 0;
+		const client = hookedClient(xp, (url) => {
+			if (url === RENDER && ++renders === 2) controller.abort(new Error(SIGTERM));
+		});
+
+		const report = await replay({ xp: client, signal: controller.signal });
+
+		assert.equal(xp.requestsTo('render').length, 2);
+		assert.equal(history(`${PAGE}:no`).length, 2);
+		assert.equal(report.stopped, SIGTERM);
+	});
+
+	test('keeps the reason the run stopped for first', async () => {
+		const { replay, xp } = setUp([
+			page(PAGE, '/aap'),
+			page(OTHER_PAGE, '/dagpenger', {
+				versions: [
+					{ id: 'v1', time: JANUARY, html: '<p>Januar</p>' },
+					{ id: 'v2', time: FEBRUARY, html: '<p>Februar</p>' },
+				],
+			}),
+		]);
+		xp.fail(`id=${PAGE}`, 500);
+		const controller = new AbortController();
+		const client = hookedClient(xp, (url) => {
+			// The first page has failed, and stopped the run, when the second is rendered
+			if (url === RENDER) controller.abort(new Error(SIGTERM));
+		});
+
+		const report = await replay({ xp: client, signal: controller.signal, concurrency: 2, maxFailuresInARow: 1 });
+
+		assert.equal(
+			report.stopped,
+			`1 pages in a row could not be replayed. The last reason: XP's content service answered 500 for ${PAGE}:no: Fake failure`
+		);
+		assert.equal(report.failed, 2);
+	});
+
+	test('replays no page when it is stopped after XP has listed the content, before the first page starts', async () => {
+		const { replay, xp, audit, pageLines } = setUp([page(PAGE, '/aap')]);
+		const controller = new AbortController();
+		const { record } = audit;
+		// The line for an id that XP lists no page for is stored after the listing, and before the pages start
+		audit.record = async (line) => {
+			if (line.kind === 'left-out') controller.abort(new Error(SIGTERM));
+			await record(line);
+		};
+
+		const report = await replay({
+			contentIds: [PAGE, 'eeeeeeee-0000-4000-8000-000000000001'],
+			signal: controller.signal,
+		});
+
+		assert.deepEqual(xp.requestsTo('content'), []);
+		assert.deepEqual(pageLines(), []);
+		assert.equal(report.stopped, SIGTERM);
+		assert.equal(audit.lines.at(-1)?.notStarted, 1);
+	});
+
+	test('asks XP for no content, and rejects with the reason, when it is stopped before it starts', async () => {
+		const { replay, xp, audit } = setUp([page(PAGE, '/aap')]);
+
+		await assert.rejects(replay({ signal: AbortSignal.abort(new Error(SIGTERM)) }), { message: SIGTERM });
+
+		assert.deepEqual(xp.requestsTo('nodeList'), []);
+		assert.deepEqual(audit.lines.at(-1), { kind: 'run-ended', stopped: SIGTERM });
+	});
+
+	test('stops listing the content of a layer after the answer from XP that it is waiting for, and rejects', async () => {
+		const { replay, xp, audit } = setUp([page(PAGE, '/aap'), page(OTHER_PAGE, '/dagpenger')], { nodesPerAnswer: 1 });
+		const controller = new AbortController();
+		const client = hookedClient(xp, (url) => {
+			if (url.includes('/nodeList')) controller.abort(new Error(SIGTERM));
+		});
+
+		await assert.rejects(replay({ xp: client, signal: controller.signal }), { message: SIGTERM });
+
+		assert.equal(xp.requestsTo('nodeList').length, 1);
+		assert.deepEqual(audit.lines.at(-1), { kind: 'run-ended', stopped: SIGTERM });
+	});
+});
+
+// Two office pages with 3000 versions each took six hours on 2026-12-02, and logged nothing until they were done
+describe('a page that takes long', () => {
+	test('logs where it is when it has been replayed for a minute, and again a minute after that', async () => {
+		const { replay, xp, lines } = setUp(pageWithFourRenders());
+		// Each render takes 30 seconds
+		let time = Date.parse(JANUARY);
+		const client = hookedClient(xp, (url) => {
+			if (url === RENDER) time += 30_000;
+		});
+
+		await replay({ xp: client, now: () => new Date(time) });
+
+		const counts = { key: `${PAGE}:no`, path: '/aap', atVersion: 1, ofVersions: 1, unchanged: 0, skipped: 0 };
+		assert.deepEqual(
+			lines.filter(({ message }) => message === 'Replaying a page').map(({ details }) => details[0]),
+			[
+				// After the second render, 60 seconds after the page started
+				{ ...counts, renders: 2, stored: 2 },
+				// After the fourth render, 60 seconds after the line before
+				{ ...counts, renders: 4, stored: 4 },
+			]
+		);
+	});
+
+	test('logs where it is after a version that has no render, and after `progressLogInterval`', async () => {
+		const { replay, xp, lines } = setUp([
+			page(PAGE, '/aap', {
+				versions: [
+					{ id: 'v1', time: JANUARY, html: '<p>Januar</p>' },
+					{ id: 'v2', time: FEBRUARY, html: '<p>Februar</p>' },
+				],
+			}),
+		]);
+		xp.fail('versionId=v1', 500);
+		// XP takes 35 seconds to answer that it can't return the first version
+		let time = Date.parse(JANUARY);
+		const client = hookedClient(xp, (url) => {
+			if (url.includes('versionId=v1')) time += 35_000;
+		});
+
+		await replay({ xp: client, now: () => new Date(time), progressLogInterval: 30_000, skipFailedRenders: true });
+
+		assert.deepEqual(
+			lines.filter(({ message }) => message === 'Replaying a page').map(({ details }) => details[0]),
+			[
+				{
+					key: `${PAGE}:no`,
+					path: '/aap',
+					atVersion: 1,
+					ofVersions: 2,
+					renders: 0,
+					stored: 0,
+					unchanged: 0,
+					skipped: 1,
+				},
+			]
+		);
+	});
+
+	test('logs nothing for a page that is done within a minute', async () => {
+		const { replay, lines } = setUp(pageWithFourRenders());
+
+		await replay();
+
+		assert.deepEqual(
+			lines.filter(({ message }) => message === 'Replaying a page'),
+			[]
 		);
 	});
 });

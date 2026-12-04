@@ -8,7 +8,9 @@
 // | `left-out`    | When something is left out, before the run goes   | The page, and what was left out and why: the  |
 // |               | on                                                | fields of `LeftOut`                           |
 // | `page`        | When the run is done with a page                  | The page, its `outcome`, and its counts       |
-// | `run-ended`   | When the run has gone through its pages           | The totals of the run, and `notStarted`       |
+// | `run-ended`   | When the run has gone through its pages, or has   | The totals of the run, and `notStarted`. Also |
+// |               | stopped                                           | `stopped`, when the run stopped before it had |
+// |               |                                                   | gone through every page                       |
 //
 // The `outcome` of a page is `replayed` (the run replayed it to the end), `stopped` (the replay of the page stopped at
 // an error, which is the `detail`, and a later run continues it) or `already-replayed` (an earlier run replayed it to

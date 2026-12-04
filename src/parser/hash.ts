@@ -14,6 +14,31 @@ import { stableUrlKey } from './urls.ts';
 // the version stays at 1.
 const HASH_VERSION = 1;
 
+// A date as the frontend writes it next to a label: `06.08.2026` (`L` in Norwegian), `06/08/2026` (`L` in British
+// English), `6. august 2026` and `6. august` (`formatDate()` in nav-enonicxp-frontend).
+const DATE = String.raw`(?:\d{1,2}[./]\d{1,2}[./]\d{4}|\d{1,2}\. \p{L}+(?: \d{4})?)`;
+
+// A line of text that is only the date a page was published, the date it was updated, or both, as the frontend writes
+// it: `Publisert 07.03.2020 | Oppdatert 06.08.2026`, `Oppdatert 03.11.2026`, `Updated 6. August 2026`. The labels are
+// the `dates` of the frontend's translations. Polish and Sami pages get the Norwegian ones, and Ukrainian and Russian
+// pages the English ones.
+const DATE_LINE = new RegExp(
+	String.raw`^(?:(?:Publisert|Published) ${DATE}(?: \| (?:Oppdatert|Updated) ${DATE})?|(?:Oppdatert|Updated) ${DATE})$`,
+	'u'
+);
+
+// Removes the lines of `toText()` that are only the date a page was published or updated. The date it was updated is
+// the time XP last saved the page, which changes when nothing on the page has, and the archive records changes to the
+// content. A date in a sentence is kept: only a line that is nothing but the date is removed.
+//
+// `'Publisert 07.03.2020 | Oppdatert 06.08.2026\nTelefon'` → `'Telefon'`
+// `'Fristen er 06.08.2026'` → `'Fristen er 06.08.2026'`
+const withoutDateLines = (text: string): string =>
+	text
+		.split('\n')
+		.filter((line) => !DATE_LINE.test(line))
+		.join('\n');
+
 /**
  * Hashes the content of a page. Two renderings of a page get the same hash if they have the same content, so a new
  * snapshot is only needed when the hash changes.
@@ -21,13 +46,15 @@ const HASH_VERSION = 1;
  * The hash is made from:
  *
  * - the text that `toText()` returns, with every run of whitespace counted as one space. Text inside `<nav>` is not
- *   in it.
+ *   in it, and nor is a line that is only the date the page was published or updated, such as
+ *   `Publisert 07.03.2020 | Oppdatert 06.08.2026`.
  * - the targets of the links, apart from links to places on the page itself
  * - the images, videos and embeds, each by its URL, or by its label if it has no URL
  *
  * The markup is not part of it. A frontend release that renames every class, changes the wrappers or asks for images
  * at another width leaves the hash as it was. An editor changing one word gives a new hash, unless the word is inside
- * a `<nav>`: a change inside a `<nav>` only gives a new hash when it changes a link or a media item.
+ * a `<nav>`: a change inside a `<nav>` only gives a new hash when it changes a link or a media item. XP updating the
+ * page without changing it, which changes only the date the page shows as updated, leaves the hash as it was.
  *
  * @example
  * `hashOf({ text: 'Hei', links: [], media: [] }, new URL('https://www.nav.no/aap'))`
@@ -50,7 +77,7 @@ export const hashOf = (content: { text: string; links: Link[]; media: Media[] },
 	);
 
 	const hashInput = {
-		text: content.text.replace(/\s+/g, ' '),
+		text: withoutDateLines(content.text).replace(/\s+/g, ' '),
 		links: [...new Set(linkTargets)].toSorted(),
 		media: mediaItems,
 	};

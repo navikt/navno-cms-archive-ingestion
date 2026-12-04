@@ -80,6 +80,60 @@ describe('content hash', () => {
 	});
 });
 
+// A page with a heading, the date line that is given, and a paragraph
+const withDate = (dateLine: string) => `<h1>Nav økonomi stønad</h1>${dateLine}<p>Telefon 55 55 33 33</p>`;
+const withoutDate = withDate('');
+
+// On 2026-12-04, two office pages in dev had about 270 snapshots each, where the text changed three times. XP rewrote
+// them every hour, and the first version of each day showed another date after `Oppdatert`. The archive records changes
+// to the content, and the date a page was updated is not content.
+describe('the date a page was published or updated', () => {
+	test('is left out of the content hash, as the frontend writes it in each of its components', () => {
+		for (const dateLine of [
+			// ArtikkelDato, on an article and on an office page
+			'<time datetime="2020-03-07T03:11:18.657Z">Publisert 07.03.2020 | Oppdatert 06.08.2026</time>',
+			'<time datetime="2020-03-07T03:11:18.657Z">Publisert 07.03.2020</time>',
+			// ArtikkelDato on a news article: the short form, with the year
+			'<time datetime="2026-08-06T10:20:02Z">Publisert 6. august 2026 | Oppdatert 7. august 2026</time>',
+			// PageUpdatedInfo, with a no-break space after the label
+			'<p class="aksel-body-short">Oppdatert&nbsp;03.11.2026</p>',
+			// ThemedPageHeader, next to the tagline
+			'<div><p>Oppdatert 3. november 2026</p></div>',
+			// The short form without the year
+			'<p>Oppdatert 3. november</p>',
+			// The English labels, and the date as British English writes it
+			'<time datetime="2020-03-07T03:11:18.657Z">Published 07/03/2020 | Updated 06/08/2026</time>',
+			'<p>Updated 6. August 2026</p>',
+			'<p>Published 6. August 2026</p>',
+		]) {
+			assert.equal(parse(withDate(dateLine)).hash, parse(withoutDate).hash, dateLine);
+		}
+	});
+
+	test('is kept in the text and in the archived HTML', () => {
+		const page = parse(withDate('<p>Oppdatert&nbsp;03.11.2026</p>'));
+
+		assert.match(page.text, /^Oppdatert 03\.11\.2026$/m);
+		assert.match(page.html, /Oppdatert 03\.11\.2026/);
+	});
+
+	test('is part of the content hash when it is in a line with other text', () => {
+		for (const [first, second] of [
+			['<p>Fristen er 06.08.2026.</p>', '<p>Fristen er 07.08.2026.</p>'],
+			['<p>Oppdatert 06.08.2026: ny sats</p>', '<p>Oppdatert 07.08.2026: ny sats</p>'],
+			['<p>Tabellen: Oppdatert 06.08.2026</p>', '<p>Tabellen: Oppdatert 07.08.2026</p>'],
+			['<p>Publisert 06.08.2026 av Nav</p>', '<p>Publisert 07.08.2026 av Nav</p>'],
+		]) {
+			assert.notEqual(parse(withDate(first)).hash, parse(withDate(second)).hash, first);
+		}
+	});
+
+	test('is part of the content hash when the label is another word', () => {
+		assert.notEqual(parse(withDate('<p>Endret 06.08.2026</p>')).hash, parse(withoutDate).hash);
+		assert.notEqual(parse(withDate('<p>Publisert 06.08.2026 | Endret 07.08.2026</p>')).hash, parse(withoutDate).hash);
+	});
+});
+
 // Changes that a release of the frontend, Aksel or Next.js can make to the HTML of a page whose content is unchanged
 describe('content hash across frontend releases', () => {
 	for (const name of ['aap', 'statistikk-arkiv', 'statistikk-tabell']) {

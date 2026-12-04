@@ -7,6 +7,7 @@ import { openAudit } from './audit.ts';
 import { parseReplayConfig, type ReplayStorage } from './config.ts';
 import { openProgress } from './progress.ts';
 import { runReplay } from './replay.ts';
+import { stopOnSignals } from './signals.ts';
 import { createXpClient } from './xpClient.ts';
 
 const createSink = (storage: ReplayStorage): Promise<Sink | DirectorySink> => {
@@ -34,6 +35,8 @@ const defaultProgressFile = (storage: ReplayStorage): string =>
 		: join(tmpdir(), `replay-progress-${storage.indexPrefix ?? 'ingestion'}.jsonl`);
 
 try {
+	// Before anything else: a pod can be stopped while it lists the content in XP, which takes minutes
+	const signal = stopOnSignals({ logger });
 	const {
 		xpOrigin,
 		renderUrl,
@@ -55,6 +58,7 @@ try {
 		progress: await openProgress(progressFile),
 		audit,
 		logger,
+		signal,
 	});
 
 	// The directory sink has no viewer. Its index page lists the pages, with a link to the latest snapshot of each.

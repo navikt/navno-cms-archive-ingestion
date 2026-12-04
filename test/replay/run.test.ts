@@ -12,12 +12,17 @@ import { test, type TestContext } from 'node:test';
 import { fakeXp, FRAGMENT, PAGE, PAGE_TYPE, SECRET } from './fakeXp.ts';
 
 // Starts a server on a free port that answers as the fake XP and the fake frontend do. It is closed when the test is
-// done.
-const serve = async (t: TestContext, xp: ReturnType<typeof fakeXp>) => {
+// done. `beforeAnswer` is awaited before each answer, with the path of the request.
+const serve = async (
+	t: TestContext,
+	xp: ReturnType<typeof fakeXp>,
+	beforeAnswer: (path: string) => Promise<void> = async () => {}
+) => {
 	const server = createServer(async (request, response) => {
 		const chunks: Buffer[] = [];
 		for await (const chunk of request) chunks.push(chunk as Buffer);
 		const body = Buffer.concat(chunks).toString();
+		await beforeAnswer(request.url ?? '/');
 
 		const answer = await xp.fetch(`http://localhost${request.url ?? '/'}`, {
 			method: request.method ?? 'GET',
@@ -37,16 +42,20 @@ const serve = async (t: TestContext, xp: ReturnType<typeof fakeXp>) => {
 	return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 };
 
-// Runs `node src/replay/run.ts` with the environment that is given, and resolves with its exit code when it has ended
-const run = async (env: Record<string, string>): Promise<number | null> => {
+// Starts `node src/replay/run.ts` with the environment that is given. `exited` resolves with its exit code when it has
+// ended.
+const start = (env: Record<string, string>) => {
 	const child = spawn(process.execPath, ['src/replay/run.ts'], {
 		cwd: new URL('../..', import.meta.url),
 		env: { PATH: process.env.PATH, LOG_LEVEL: 'silent', ...env },
 		stdio: 'ignore',
 	});
-	const [code] = (await once(child, 'exit')) as [number | null];
-	return code;
+	const exited = once(child, 'exit').then(([code]) => code as number | null);
+	return { child, exited };
 };
+
+// Runs `node src/replay/run.ts` with the environment that is given, and resolves with its exit code when it has ended
+const run = (env: Record<string, string>): Promise<number | null> => start(env).exited;
 
 // The snapshots in a directory that the directory sink has stored in, each as `{ url, cause, number, capturedAt }`
 const snapshotsIn = async (dir: string) => {
@@ -223,4 +232,57 @@ test('`node src/replay/run.ts` exits with code 1 when a page could not be replay
 
 	const { XP_ORIGIN: _, ...withoutXpOrigin } = env;
 	assert.equal(await run(withoutXpOrigin), 1);
+});
+
+// The pod was drained on 2026-12-04. The replay was process 1 in it, and Linux ignores a signal that process 1 has no
+// handler for, so it went on until it was killed, and its log ended without a word about why.
+test('`node src/replay/run.ts` stops at SIGTERM after the render it is on, stores the last line of the audit, and exits with code 1', async (t) => {
+	const xp = fakeXp(contents());
+	let replay: ReturnType<typeof start> | undefined;
+	const origin = await serve(t, xp, async (path) => {
+		// SIGTERM comes while the first version is being rendered, and the render is answered after it
+		if (path === '/render-from-props' && xp.requestsTo('render').length === 0) {
+			replay?.child.kill('SIGTERM');
+			await new Promise((resolve) => {
+				setTimeout(resolve, 200);
+			});
+		}
+	});
+	const dir = await mkdtemp(join(tmpdir(), 'replay-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+
+	const startedAt = Date.now();
+	replay = start({
+		XP_ORIGIN: origin,
+		RENDER_URL: `${origin}/render-from-props`,
+		SERVICE_SECRET: SECRET,
+		PUBLIC_ORIGIN: 'https://www.nav.no',
+		ARCHIVE_DIR: dir,
+	});
+
+	assert.equal(await replay.exited, 1);
+	// The process ended when the replay had stopped, and did not wait for the 150 seconds it is given
+	assert.ok(Date.now() - startedAt < 10_000);
+	// The render that was going on was stored, and the versions after it were not rendered
+	assert.equal(xp.requestsTo('render').length, 1);
+	assert.deepEqual(await snapshotsIn(dir), [
+		{ url: 'https://www.nav.no/dagpenger', cause: 'replay', number: 1, capturedAt: '2026-01-01T00:00:00.000Z' },
+	]);
+	assert.equal(await readFile(join(dir, 'replay-progress.jsonl'), 'utf8'), '');
+	const { lines } = await auditIn(dir);
+	const [first, pageLine, last] = lines;
+	assert.equal(lines.length, 3);
+	assert.equal(first?.kind, 'run-started');
+	assert.deepEqual(
+		{ kind: pageLine?.kind, outcome: pageLine?.outcome, detail: pageLine?.detail },
+		{
+			kind: 'page',
+			outcome: 'stopped',
+			detail: 'The run was stopped before the page was done: The process got SIGTERM',
+		}
+	);
+	assert.deepEqual(
+		{ kind: last?.kind, stopped: last?.stopped, failed: last?.failed, notStarted: last?.notStarted },
+		{ kind: 'run-ended', stopped: 'The process got SIGTERM', failed: 1, notStarted: 0 }
+	);
 });

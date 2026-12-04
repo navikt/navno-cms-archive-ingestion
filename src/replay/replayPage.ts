@@ -93,6 +93,20 @@ export type PageReplayerOptions = {
 	audit?: Audit;
 	/** @default nothing is logged */
 	logger?: Logger;
+	/**
+	 * @default never
+	 * Stops the replay of the page. It is checked before each version and before each render, so the page stops after
+	 * the render it is on. The outcome then has `error`, and a later run continues the page after its latest snapshot.
+	 */
+	signal?: AbortSignal;
+	/**
+	 * @default 60_000
+	 * How many milliseconds a page is replayed before the line `Replaying a page` is logged, and between two such
+	 * lines. A page with thousands of versions takes hours, and logs nothing else until it is done.
+	 */
+	progressLogInterval?: number;
+	/** @default the system clock. The clock that `progressLogInterval` is measured with. */
+	now?: () => Date;
 };
 
 const SILENT_LOGGER: Logger = { info: () => {}, warn: () => {}, error: () => {} };
@@ -216,7 +230,16 @@ export const createPageReplayer = ({
 	skipFailedRenders = false,
 	audit = NO_AUDIT,
 	logger = SILENT_LOGGER,
+	signal,
+	progressLogInterval = 60_000,
+	now = () => new Date(),
 }: PageReplayerOptions) => {
+	// Ends the replay of the page when `signal` is aborted. The error is the `error` of the outcome.
+	const stopIfAborted = () => {
+		if (signal?.aborted) {
+			throw new Error(`The run was stopped before the page was done: ${messageOf(signal.reason)}`);
+		}
+	};
 	// Parses a rendered page, stores its files, and stores a snapshot of it if its content hash differs from the hash
 	// of the latest snapshot. Returns the summary of the latest snapshot of the page after that.
 	const storeIfChanged = async (
@@ -311,7 +334,8 @@ export const createPageReplayer = ({
 		nextSavedAt: string | undefined,
 		latestBefore: SnapshotSummary | undefined,
 		outcome: PageOutcome,
-		leftOut: RecordLeftOut
+		leftOut: RecordLeftOut,
+		logProgress: () => void
 	): Promise<SnapshotSummary | undefined> => {
 		const fetchAt = (time: string) => xp.content(version.contentId, version.locale, { id: version.id, time });
 
@@ -434,6 +458,7 @@ export const createPageReplayer = ({
 
 		let latest = latestBefore;
 		for (const time of times) {
+			stopIfAborted();
 			// The archive already has the page as it was at this time, or at a later time
 			if (latest && time <= latest.capturedAt) continue;
 			// A change to shared content from after the next version was saved, and before it was published
@@ -477,6 +502,7 @@ export const createPageReplayer = ({
 			outcome.renders += 1;
 			// oxlint-disable-next-line no-await-in-loop -- the renders of a page are stored in order
 			latest = await storeIfChanged(page, version, rendered, latest, outcome, leftOut);
+			logProgress();
 		}
 		return latest;
 	};
@@ -505,6 +531,8 @@ export const createPageReplayer = ({
 	};
 
 	const replayVersions = async (page: PageToReplay, outcome: PageOutcome, leftOut: RecordLeftOut): Promise<void> => {
+		// When the replay of the page started, or when it last logged where it is
+		let loggedAt = now().getTime();
 		const current = await xp.content(page.id, page.locale);
 		if (!current) {
 			await leftOut({ what: 'page', reason: 'no-content' });
@@ -530,16 +558,41 @@ export const createPageReplayer = ({
 			outcome.skipped += 1;
 		}
 
+		// Logs where the replay of the page is, when it has gone on for `progressLogInterval` since it started or since the
+		// last such line. It is called after each render and after each version.
+		//
+		// → Replaying a page { key: 'db0621fa-…:no', path: '/no/…/nav-okonomi-stonad', atVersion: 150, ofVersions: 3000, renders: 149, stored: 14, unchanged: 135, skipped: 0 }
+		let atVersion = 0;
+		const logProgress = () => {
+			const time = now().getTime();
+			if (time - loggedAt < progressLogInterval) return;
+			loggedAt = time;
+			const { key, renders, stored, unchanged, skipped } = outcome;
+			logger.info('Replaying a page', {
+				key,
+				...(page.publicPath === undefined ? {} : { path: page.publicPath }),
+				atVersion,
+				ofVersions: versions.length,
+				renders,
+				stored,
+				unchanged,
+				skipped,
+			});
+		};
+
 		for (const [index, version] of versions.entries()) {
+			stopIfAborted();
+			atVersion = index + 1;
 			const next = versions[index + 1];
 			const { until, unpublishedAt } = endOf(version, next);
 			// The archive already has everything from the time this version was the published one
 			if (latest && until !== undefined && until <= latest.capturedAt) continue;
 
 			// oxlint-disable-next-line no-await-in-loop -- the versions of a page are replayed in order
-			latest = await replayVersion(page, version, until, next?.savedAt, latest, outcome, leftOut);
+			latest = await replayVersion(page, version, until, next?.savedAt, latest, outcome, leftOut, logProgress);
 			// oxlint-disable-next-line no-await-in-loop -- the versions of a page are replayed in order
 			if (unpublishedAt) latest = await recordUnpublishing(unpublishedAt, latest, outcome);
+			logProgress();
 		}
 	};
 
