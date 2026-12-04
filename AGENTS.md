@@ -750,8 +750,14 @@ of a Naisjob in nais/liberator, and its variables against `parseReplayConfig()`.
   OpenSearch, and the job has `readwrite`. The objects in the bucket can stay: each one is named by the SHA-256 of its
   bytes, so a run that stores the same bytes again finds the object there. Deleting the job leaves the bucket and its
   objects, because naiserator keeps a bucket unless `cascadingDelete` is set.
-- **A run replays 20 pages unless it is told otherwise**, because every deploy starts one. `REPLAY_MAX_PAGES` is 20 in
-  `.nais/replay.yml`. Raise it, or remove it, for a run that is started in Nais Console.
+- **A run replays every page of every layer.** Since 2026-12-04, `.nais/replay.yml` sets no `REPLAY_MAX_PAGES` and no
+  `REPLAY_LOCALES`. It sets `REPLAY_SKIP_FAILED_RENDERS=true`, because XP answers 500 for some versions every time, and
+  `REPLAY_CONCURRENCY=8`, which is not measured. Until then a run replayed 20 pages, because every deploy starts a run.
+  Every deploy now starts a full run. A run goes on after the snapshots that the archive has, so a second run stores
+  nothing twice. It asks XP for every page again. For a short run, set `REPLAY_MAX_PAGES` in `.nais/replay.yml`. No full
+  run had been done when this was written: the time it takes, the disk it needs in OpenSearch, and what it does to XP in
+  dev were not known. The log has a `Page replayed` line for each page, with the number of the page and the number of
+  pages, and `GET /_cat/allocation?v` shows the disk that OpenSearch has left.
 - **One run at a time.** Neither a deploy nor "Trigger run" waits for a run that is going. Two runs at the same time
   replay the same pages, and a page stops in one of them when the other has stored a snapshot of it first. The numbered
   snapshots keep a change from being stored twice.

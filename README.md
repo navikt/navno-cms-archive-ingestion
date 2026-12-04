@@ -285,9 +285,10 @@ Without `ARCHIVE_DIR`, the replay stores in OpenSearch and the bucket, with the 
 run in a pod on Nais, because the bucket is written to as the service account of the pod. On Nais, the replay is the
 Naisjob in `.nais/replay.yml`:
 
-1. Run the workflow "Run a replay in dev". The deploy starts a run of 20 pages. It stores in a test archive of its
-   own: the indices whose names start with `replay-test-`, and the bucket `navno-cms-archive-replay-test-dev`. The audit
-   of the run is in the index `replay-test-ingestion-replay-audit-v1`.
+1. Run the workflow "Run a replay in dev". The deploy starts a full run: every page of every layer, eight pages at a
+   time. It stores in a test archive of its own: the indices whose names start with `replay-test-`, and the bucket
+   `navno-cms-archive-replay-test-dev`. The audit of the run is in the index `replay-test-ingestion-replay-audit-v1`.
+   For a short run, set `REPLAY_MAX_PAGES` in `.nais/replay.yml` first.
 2. For the next run, open the job `navno-cms-archive-replay` in Nais Console. Change the settings with "Set environment
    variables", such as `REPLAY_MAX_PAGES` or `REPLAY_CONCURRENCY`, and start the run with "Trigger run". The settings
    are kept until the next deploy. Leave `REPLAY_INDEX_PREFIX` as it is, so that the run stays in the test archive.

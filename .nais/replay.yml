@@ -48,10 +48,20 @@ spec:
       value: {{replayBucketName}}
     - name: REPLAY_INDEX_PREFIX
       value: replay-test-
-    # Each deploy starts a run, and this keeps that run short. A run that is started in Nais Console has the variables
-    # that are set on the job's page there, until the next deploy. AGENTS.md lists every setting, under "The replay".
-    - name: REPLAY_MAX_PAGES
-      value: "20"
+    # A full run: every page of every layer, because REPLAY_MAX_PAGES and REPLAY_LOCALES are not set. Each deploy
+    # starts a run, so each deploy starts a full run. A run goes on after the snapshots that the archive has: a second
+    # run stores nothing twice, and asks XP for every page again. For a short run, set REPLAY_MAX_PAGES here.
+    # AGENTS.md lists every setting, under "The replay".
+    #
+    # XP answers 500 for some versions of content, every time. Without this, the replay of a page stops at such a
+    # version, and the run stops when 10 pages in a row have stopped. With it, the version is left out, with a line in
+    # the audit.
+    - name: REPLAY_SKIP_FAILED_RENDERS
+      value: "true"
+    # Eight pages at a time. The number is not measured. XP in dev is shared with everyone who tests there, and for
+    # each request XP reads every version of the content that is asked for.
+    - name: REPLAY_CONCURRENCY
+      value: "8"
   # SERVICE_SECRET, which XP and the frontend expect in the `secret` header
   envFrom:
     - secret: {{secret}}
@@ -71,7 +81,7 @@ spec:
       external:
         - host: {{xpHost}}
         - host: storage.googleapis.com
-  # Not measured. A run replays one page at a time unless REPLAY_CONCURRENCY is set, and at most 16.
+  # Not measured. A run replays eight pages at a time (REPLAY_CONCURRENCY above), and at most 16.
   resources:
     limits:
       memory: 1Gi
