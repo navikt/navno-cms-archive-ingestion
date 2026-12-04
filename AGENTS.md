@@ -129,9 +129,12 @@ The replay is in `src/replay/`:
 - `renderTimes.ts`: `createRenderTimeFinder()`, `contentIdsIn()` and `SHARED_TYPES`. Finds the times to render a version
   at.
 - `versionedFiles.ts`: `createVersionedFileFetcher()` and `attachmentOf()`. Fetches a file as it was at a time.
-- `xpClient.ts`: `createXpClient()`. Calls XP's archive services and the frontend's `/render-from-props`.
+- `xpClient.ts`: `createXpClient()`. Calls XP's archive services and the frontend's `/render-from-props`. It gives each
+  version of content the time it became the published one, and lists the versions that never were.
 - `nodeIndex.ts`: `indexNodes()`. Gives the type of content, and the layer that has its versions.
 - `progress.ts`: `openProgress()`. The file that records the pages that were replayed to the end.
+- `audit.ts`: `openAudit()`, `openAuditFile()` and `createOpenSearchAudit()`. The audit of a run: a line for each page
+  that the run is done with, and a line for everything that it left out. The file starts with a table of the lines.
 - `cache.ts`: `cached()`. Keeps what was fetched from XP in memory for the next page.
 
 `src/cli.ts` is the command line program. `src/archive.css` is the stylesheet for archived pages.
@@ -443,8 +446,10 @@ examples has the URL `https://www.nav.no/side`. The parser resolves every `href`
 The replay stores the past in the archive. For every page that is published in XP now, it goes through the versions
 that XP has of the page, oldest first, and stores a snapshot for each time the page changed. `pnpm replay` runs it.
 
-It has been run against XP four times, all on 2026-12-01, each time for three pages in dev, into a directory. The
-replay has not been run into OpenSearch and the bucket, and not over every page.
+It has been run against XP four times, all on 2026-12-01, each time for three pages in dev, into a directory. The replay
+has not been run into OpenSearch and the bucket, and not over every page. In those four runs, a version had the time it
+was saved. The rules about the time a version was published are from 2026-12-03. They have run against the fake XP of
+the tests only: XP in dev sent no time of a commit when they were written.
 
 - The first run stored 12 snapshots, each one a change to the text or the images of its page. It showed two bugs: an
   office page was not rendered when its editorial page changed, and the parser didn't read a layer in the URL of an
@@ -480,11 +485,50 @@ replay has not been run into OpenSearch and the bucket, and not over every page.
   The limits `REPLAY_MAX_PAGES` and `REPLAY_CONTENT_IDS` don't shorten it. The replay logs
   `Listing the content of a layer in XP` when it starts on a layer, and again after each answer, with the number of
   nodes so far. The first run logged nothing in that time, and looked as if it had stopped.
-- **A replayed snapshot has the time the page started to look like that, and not the time of the run.** Its
-  `capturedAt` is the time the version was rendered as of, its `cause` is `replay`, and its `version` has the id and the
-  time of the version in XP. Its key is `<content id>:<locale>`, the key the live ingester gives the same page, so the
-  live ingester continues the history of the page. Its URL is made from the public path that XP gives for that version,
-  so a snapshot from before a page moved has the URL the page had then.
+- **A replayed snapshot has the time the page started to look like that, and not the time of the run.** Its `capturedAt`
+  is the time the version was rendered as of, its `cause` is `replay`, and its `version` has the id of the version in XP
+  and the time it was saved, which is the time XP has for it. Its key is `<content id>:<locale>`, the key the live
+  ingester gives the same page, so the live ingester continues the history of the page. Its URL is made from the public
+  path that XP gives for that version, so a snapshot from before a page moved has the URL the page had then.
+- **The time of a version is the time it became the published one, and not the time it was saved.** XP has three times
+  for a version: the time it was saved (`timestamp`), the time of the commit that published it (`committedTime`), and
+  its `publish.from` (`publishFromTime`). Content that is online gets no new version when an edit of it is published:
+  the version that was saved is pushed as it is, and that can be days later. Content that is scheduled is pushed when it
+  is scheduled, and the site serves it from its `publish.from`. `createXpClient()` gives each version the later of the
+  time of its commit and its `publish.from`, as `publishedAt`. Example: a version that was saved on a Monday at 14:00
+  and published on the Tuesday at 09:00 has Tuesday 09:00, and a version that was scheduled on the Monday for Friday at
+  08:00 has Friday 08:00. The version before it was the published one until then. A first publish, and a publish after
+  an unpublishing, make the version at that moment, so there the two times are the same. For a version that XP sends no
+  `committedTime` for, the time is the time it was saved, or its `publish.from` when that is later. Until 2026-12-03
+  every version had the time it was saved. The viewer has shown a scheduled version with its `publish.from` since
+  navikt/navno-cms-archive#393.
+- **The time of a commit is used only when it can be the time the version was published.** That is a time after the
+  version was saved, before the next version was saved, and before the content was unpublished. A publish pushes the
+  version that was saved last, so a version was not published after the next one was saved. XP gives a version the id of
+  a later commit when the version is committed again, and the time of that commit is not the time the version was
+  published. For such a commit, the version has the time it was saved. A commit that replaced the first one before the
+  next version was saved can't be told from the first one, and gives the version a later time than it had.
+- **A version that was never the published one is left out.** Content that is scheduled is in XP's list of versions from
+  the time it is scheduled. A version was never public when the content was unpublished, or its next version was
+  published, at or before the time the version was scheduled for. A version is not public yet when it is scheduled for a
+  time after the run. The replay stores nothing for either and asks XP for neither. It stores a line in the audit for
+  each, with the reason `never-public` or `not-public-yet`. Example: a press release is scheduled on a Monday for the
+  Friday, and withdrawn on the Wednesday. Until 2026-12-03 the replay stored it as on the site from the Monday. Shared
+  content and files are handled in the same way: a version of a fragment that was never public is not a change to the
+  pages that use it, and a version of a file that was never public is not stored. XP's main branch leaves such versions
+  out of its own list since navikt/nav-enonicxp#2693. The branches that the replay needs don't have that change: see
+  "Assumptions about the frontend and XP".
+- **A version is not rendered as of a time at or after the time its next version was saved.** XP makes a page for a time
+  from the version of the page that was saved last at that time, whatever version it is asked for. Example: a page has a
+  version from 1 January. Its next version was saved on 1 March and published on 10 March, and a fragment on the page
+  was changed on 5 March. Visitors got the first version with the new fragment from 5 March. For 5 March, XP answers
+  with the second version, which was not published. The replay doesn't ask for that render. It stores a line in the
+  audit for the render, with the reason `next-version-saved`, and the snapshot from 10 March has both changes. XP reads
+  a time in whole seconds, so a time in the second in which the next version was saved is left out as well. A whole
+  version is left out in the same way when its next version was saved before it became the published one and published
+  after that. As a rule that is a version that was scheduled, and edited before the time it was scheduled for: XP can
+  return it as of no time at which it was the published one. It gets a line for the version, with the same reason, and a
+  warning in the log.
 - **A version is rendered at its own time, and at each time shared content that it uses was changed.** A page gets no
   new version in XP when a fragment or a global value on it changes. Example: a page has versions from 1 January and
   1 March, and a fragment on it was changed on 1 February. The replay renders the page as of 1 January, 1 February and
@@ -492,7 +536,8 @@ replay has not been run into OpenSearch and the bucket, and not over every page.
   eight types in `SHARED_TYPES`, which are XP's `contentTypesWithDeepReferences`. `createRenderTimeFinder()` finds what
   a version uses from the content ids in its raw content, and follows chains, such as a global value in a fragment. It
   can return a time at which the page didn't change. That render stores nothing, because the content hash is the same.
-  With `REPLAY_SHARED_CONTENT=false`, each version is rendered at its own time only.
+  With `REPLAY_SHARED_CONTENT=false`, each version is rendered at its own time only. The time that shared content was
+  changed is the time a version of it became the published one, as for a version of a page.
 - **An office page is also rendered at each time its editorial page was changed.** An office page (`office-page`)
   shows the content of an editorial page (`office-editorial-page`), and gets no new version in XP when the editorial
   page changes. XP finds the editorial page with a query, so its id is not in the raw content of the office page. It
@@ -513,9 +558,10 @@ replay has not been run into OpenSearch and the bucket, and not over every page.
   at its first `.`, and a time with decimals loses its `Z` that way.
 - **A file is fetched from XP as it was at the time, and is stored only if it matches the fingerprint in its link.**
   The site answers the URL of a file with the file as it is today, whatever fingerprint the URL has. The replay asks
-  XP's `attachment` service for the version of the file that was the published one at the time of the render. When
-  every version that XP has of the file is from after that time, it asks for the oldest one: XP's history of a file can
-  start after the version of the page that links to it. The
+  XP's `attachment` service for the version of the file from the time of the render: the last one that was saved at or
+  before it, of the versions that have been the published one. The version is picked by the time it was saved, because
+  XP picks the content of a page for a time in that way. When every version that XP has of the file is from after that
+  time, it asks for the oldest one: XP's history of a file can start after the version of the page that links to it. The
   fingerprint in the URL is the SHA-1 of the bytes. If the bytes have another SHA-1, the file is not stored, and it is
   counted in `filesMissing`. The id of a stored file is made from the fingerprint, and the live ingester takes a file
   with that id as stored, so other bytes under that id would never be corrected. A file that is not an attachment in XP
@@ -587,21 +633,105 @@ What the replay doesn't do:
 - **A page that was published again without a change.** XP leaves a version out of its list when it has the same
   `modifiedTime` as the version before it. A page that was unpublished, and then published again as it was, gets a
   `gone` snapshot, and nothing for the time it was published again. The live ingester stores a snapshot when it
-  captures the page.
-- **The time a version was published.** The time of a version is the time it was saved. A version that was saved on a
-  Monday and published on the Tuesday, or scheduled for a later day, gets the time it was saved. XP has the time it was
-  published in the commit of the version, and its `content` service doesn't return it.
+  captures the page. XP's main branch lists such a version since navikt/nav-enonicxp#2693, when the page was unpublished
+  before it. The branches that the replay needs don't have that change.
+- **The time a version was published, from an XP that doesn't send it.** The time is the `committedTime` of a version,
+  which XP sends from the change of 2026-12-03 in nav-enonicxp (`withCommittedTime()`). From an XP without that change,
+  a version that was saved on a Monday and published on the Tuesday gets the Monday. A version that was scheduled gets
+  the time it was scheduled for from any XP.
+- **Shared content as it was public at a time.** XP picks the shared content of a page for a time by the time each
+  version was saved. Example: a fragment was saved on a Monday and published on the Tuesday, and a page that uses it got
+  a new version on the Monday evening. The snapshot of the page from the Monday evening has the new fragment, a day
+  before visitors got it. The render for the Tuesday then stores nothing, because the content is the same. When the page
+  is not rendered as of a time between the two, the change is stored with the right time.
 - **A version that is not a page.** Content that was a link or a redirect in an earlier version has no render props or
   no public path for that version. Nothing is stored for it, so the archive has the version before it for that time.
 - **Content that a page finds with a query, and content that refers to the page.** XP returns what a query finds as it
   is now: the products on an overview page, for example. An alert that is shown on a page refers to the page. The page
   doesn't refer to the alert, so the replay doesn't find a change to it.
 
+## The audit of the replay
+
+A run of the replay stores an audit: a line for each page that it is done with, and a line for everything that it left
+out, with the reason. The audit is the record of what was not stored in the archive. Until 2026-12-03, a version that
+was left out was a warning in the log and a number in a total. The log is not stored with the archive, and Nais's
+documentation gives no period that it is kept for.
+
+The audit was written on 2026-12-03. It has been stored by runs against the fake XP of the tests only: no run against
+XP has stored one, and its index has not been made in a real OpenSearch.
+
+- **Everything that a run leaves out gets a line, and so does every page that the run is done with.** A `left-out`
+  line has what was left out (`what`), why (`reason`) and the page. When it is about one version of the page, it also
+  has the version and the time. A `page` line has what the run did with the page (`outcome`), and the counts of the
+  page. A run also stores a line when it starts, with its settings, and a line when it ends, with its totals. The
+  comment at the top of `src/replay/audit.ts` has a table of the four kinds of lines, and a table of what each `what`
+  and `reason` means. This is the line for a version that was not a page, from a run against the fake XP of the tests:
+
+  ```json
+  {"kind":"left-out","key":"aaaaaaaa-0000-4000-8000-000000000001:no","path":"/dagpenger","what":"version","reason":"not-a-page","version":"v1","asOf":"2026-01-01T00:00:00.000Z","run":"2026-12-03T14:22:00.405Z","at":"2026-12-03T14:22:00.420Z"}
+  ```
+
+- **The outcome `replayed` means that the run went through every version of the page. It doesn't mean that everything
+  was stored.** The `leftOut` of the line is the number of `left-out` lines that the run stored for the page. A page
+  that XP lists and returns no content for has the outcome `replayed`, with `versions: 0` and `leftOut: 1`. The pages
+  that the archive can lack something of are the pages with a `left-out` line, and the pages whose last `page` line has
+  the outcome `stopped`.
+- **A line is stored before the replay goes on, and the replay of the page stops if the line can't be stored.** When the
+  page has a later snapshot, what was left out can't be added, because a snapshot is never stored before one that the
+  page already has. A later run doesn't find it again either: it asks XP for nothing about a version that was replaced
+  at or before the time of the latest snapshot of the page. The line is then the only record of what was left out, so
+  nothing is left out without one. A page whose `page` line can't be stored is counted as `failed`, and is not recorded
+  as done.
+- **What the archive lacks is in the `left-out` lines of every run, and not only of the last one.** Example: with
+  `REPLAY_SKIP_FAILED_RENDERS`, a run leaves out a version of /aap that XP answers 500 for, and stores the versions
+  after it. The next run asks XP for nothing about that version, and its `page` line for /aap has `leftOut: 0`. The same
+  thing can also have a line in more than one run: a run that goes through a page asks XP for the version that is
+  published now, whatever the archive has.
+- **A line is never changed, and never replaces another line.** In a file, the lines of a run are added after the
+  lines of the runs before it. In OpenSearch, a line is a document with the id `<run>:<number>`, and it is stored with
+  `_create`, which stores a document only if no document has the id. Each line has the time its run started, as `run`,
+  and the time it was stored, as `at`.
+- **A `reason` is one of a fixed list, and what XP or the frontend answered is in `detail`.** The lines can then be
+  counted by `what` and `reason`. `LeftOut` in `audit.ts` is the list. A new way of leaving something out gets a new
+  `reason` there and in the table at the top of the file, and a test of its line.
+- **A version that was never the published one gets a line, and the archive lacks nothing for it.** The line has the
+  reason `never-public` or `not-public-yet`, and the time the version was scheduled for as `asOf`. XP lists the version
+  and the replay stores nothing for it, so it gets a line, as a version that is not a page does. A later run stores the
+  line again, unless the archive has the page from that time or later. A version that is not public yet therefore gets a
+  line in each run until it is published.
+- **A line with the reason `next-version-saved` is for something that XP can't return.** A line for a render has the
+  version that was the published one, and the time that shared content changed as `asOf`. The archive has that change
+  from the time the next version was published, and not the page as it was between the two times. A line for a version
+  has the time the version became the published one as `asOf`, which as a rule is the time it was scheduled for. The
+  archive lacks the page as it was from then until the next version was published.
+- **A file, and shared content that XP can't return, get one line for each page in a run.** The replay finds them again
+  at each render of the page. The line is from the first time, and has the version of the page that was replayed then.
+  `filesMissing` counts a file each time.
+- **A `file` line means that the file was not stored for that render. The archive can still have the file.** A later
+  render, a later run or the live ingester can have stored it: a file is stored by the id in its link.
+  `sink.getFile()` returns the record of a file if the archive has it.
+- **A page that a run didn't start has no line.** A run stops when 10 pages in a row have failed. The last line of the
+  run then has the reason, as `stopped`, and the number of pages that were not started, as `notStarted`. A run has gone
+  through every page that XP lists when it ends with `failed: 0` and `notStarted: 0`, and the settings in its first line
+  have no `maxPages`, no `contentIds` and no `locales`. Every one of those pages then has a `page` line in that run.
+- **The audit is stored next to the snapshots.** `openAudit()` chooses the place. A run into a directory stores the
+  audit in the file `replay-audit.jsonl` in that directory, with one line of JSON for each line of the audit. A run into
+  OpenSearch stores it in the index `ingestion-replay-audit-v1`, with the prefix that the other indices of the run have.
+  A pod on Nais has no directory that is kept when the pod is replaced, so the audit of a run there can't be a file. In
+  the index, these fields can be searched on: `kind`, `run`, `at`, `key`, `path`, `outcome`, `what`, `reason`,
+  `version`, `asOf`, `url`, `content` and `leftOut`. The other fields of a line, such as `detail` and the counts of a
+  page, are stored with the line. The index is made with its fields only when it doesn't exist, as the indices of the
+  sink are. A search with `{ "query": { "term": { "kind": "left-out" } }, "sort": [{ "at": "asc" }], "size": 1000 }`
+  returns the first 1000 lines for what was left out, sorted by the time they were stored.
+- **The audit has what the replay tried to store, and didn't. It has nothing about what the replay never tries.** That
+  is the list under "What the replay doesn't do", such as a page that is not published now. A file that is not an
+  attachment in XP has no line either: the replay never stores such a file, and the snapshot lists it.
+
 ## The replay on Nais
 
 A run into OpenSearch and the bucket has to be in a pod, because `createBucket()` gets its token from the metadata
 server of the pod. On Nais the replay is the Naisjob `navno-cms-archive-replay`, in `.nais/replay.yml`, and the workflow
-"Deploy the replay to dev" deploys it. The job is for test runs: it stores in a test archive of its own, in dev. It was
+"Run a replay in dev" deploys it. The job is for test runs: it stores in a test archive of its own, in dev. It was
 written on 2026-12-02, and has not been deployed. With `.nais/vars-dev.yml`, the manifest was checked against the schema
 of a Naisjob in nais/liberator, and its variables against `parseReplayConfig()`.
 
@@ -610,14 +740,16 @@ of a Naisjob in nais/liberator, and its variables against `parseReplayConfig()`.
   change. That run is named `navno-cms-archive-replay-<the generation of the CronJob>`. "Trigger run" on the job's page
   in Nais Console starts another run. "Set environment variables" on that page changes the variables of the runs that
   are started there, until the next deploy. The Nais documentation says only that a job without a schedule runs once.
-- **A run stores in a test archive of its own.** That is the indices with the prefix `replay-test-`, and the bucket
-  that `replayBucketName` names in `.nais/vars-dev.yml`. The two go together, so the prefix is set in
-  `.nais/replay.yml` and not in the variables. Without the prefix, a run stores in the app's indices, and they would then list pages and files
+- **A run stores in a test archive of its own.** That is the indices with the prefix `replay-test-`, and the bucket that
+  `replayBucketName` names in `.nais/vars-dev.yml`. The two go together, so the prefix is set in `.nais/replay.yml` and
+  not in the variables. Without the prefix, a run stores in the app's indices, and they would then list pages and files
   whose bytes are only in the test bucket. The live ingester takes a file that the archive lists as stored, so it would
-  never store such a file in the app's bucket. To start a test over, delete the four `replay-test-` indices. That takes
-  the access level `admin` in OpenSearch, and the job has `readwrite`. The objects in the bucket can stay: each one is
-  named by the SHA-256 of its bytes, so a run that stores the same bytes again finds the object there. Deleting the job
-  leaves the bucket and its objects, because naiserator keeps a bucket unless `cascadingDelete` is set.
+  never store such a file in the app's bucket. To start a test over, delete the five `replay-test-` indices: the four
+  that the sink stores in, and `replay-test-ingestion-replay-audit-v1`, which has the audit. If that one is kept, it
+  still has the lines of the runs into the archive that was deleted. Deleting an index takes the access level `admin` in
+  OpenSearch, and the job has `readwrite`. The objects in the bucket can stay: each one is named by the SHA-256 of its
+  bytes, so a run that stores the same bytes again finds the object there. Deleting the job leaves the bucket and its
+  objects, because naiserator keeps a bucket unless `cascadingDelete` is set.
 - **A run replays 20 pages unless it is told otherwise**, because every deploy starts one. `REPLAY_MAX_PAGES` is 20 in
   `.nais/replay.yml`. Raise it, or remove it, for a run that is started in Nais Console.
 - **One run at a time.** Neither a deploy nor "Trigger run" waits for a run that is going. Two runs at the same time
@@ -628,7 +760,9 @@ of a Naisjob in nais/liberator, and its variables against `parseReplayConfig()`.
   content in XP. A pod that is evicted ends its run as well. `failedJobsHistoryLimit` is 3, because most runs count as
   failed, and the default keeps the pod and the log of the last one only.
 - **Each run starts without the file of the pages that are done.** Each run is a pod of its own, and the file is in the
-  temporary directory of the pod. A run asks XP for the versions of every page again, and stores nothing twice.
+  temporary directory of the pod. A run asks XP for the versions of every page again, and stores nothing twice. The
+  audit is not in the pod: it is in the index `replay-test-ingestion-replay-audit-v1`, and has the lines of every run.
+  No page has the outcome `already-replayed` there, because no run has the file.
 - **The job renders with the frontend inside the cluster.** `RENDER_URL` is `http://<frontendApp>/render-from-props`.
   The frontend must have the job under `accessPolicy.inbound`. Without it, every render fails, and the run stops when
   10 pages in a row have failed. XP is called at `https://<xpHost>`, as an external host, the way the frontend in dev
@@ -762,7 +896,38 @@ repositories can change the behaviour, and break this app.
   has to have another `modifiedTime` than the version before it. Its `timestamp` is the time it was saved. Its
   `unpublishedTime` is the time of the next committed version, when that one has no `publish.from`. A version from
   before XP got layers has the id and the layer that the content had then, as `nodeId` and `locale`, and XP has to be
-  asked for it with those.
+  asked for it with those. Its `publishFromTime` is its `publish.from`. Its `committedTime` is the time of its commit,
+  which XP sends from the change of 2026-12-03 in nav-enonicxp (`withCommittedTime()`). That change was not deployed
+  when this was written, and no answer from XP with a `committedTime` has been seen.
+- **A publish in XP makes a commit, and gives content that is online no new version.** This was read on 2026-12-03 in
+  the source of XP 7.16.8, the version that nav-enonicxp builds with. It has not been seen in XP's data. A publish sets
+  `publish.from` only on content that has none: content that is published for the first time, or again after an
+  unpublishing. That makes a new version at the moment of the publish. For content that is online, the version that was
+  saved last is pushed to master as it is (`setPublishInfo()` in `PublishContentCommand`). The publish then makes a
+  commit for the versions that it pushed, with the time of the commit and a message that starts with
+  `COM_ENONIC_XP_CONTENT_PUBLISH`, and each of those versions gets the id of the commit. An unpublishing makes a new
+  version without `publish.from`, and commits it. Content that is unchanged since it was published is not pushed again,
+  so its commit is the one from its publish. One case was not settled: a publish of a parent that was moved pushes every
+  child under it, and XP stores the id of a new commit on a version that already has one.
+- **XP makes a page for a time from the versions that were saved last at that time.** In the `content` service,
+  `versionId` selects the raw content and the public path. The render props are made by a query that looks the page up
+  by its id as of the time (`get(key: $ref)` in the content queries, and `getContentVersionFromTime()` in nav-enonicxp).
+  It finds the newest committed version whose `timestamp` is at or before the time, in whole seconds. XP finds every
+  fragment and value that the page uses in the same way. It doesn't look at the time a version was published, or at its
+  `publish.from`. XP can therefore not return a version of a page as of a time after its next version was saved. It
+  returns shared content from the time it was saved, and not from the time it was published, and it returns a version
+  that was scheduled and never published.
+- **The site serves nothing for content that is scheduled, until its `publish.from`.** XP has the scheduled version in
+  master from the time it is scheduled. The lookup that the site gets its content from returns nothing for it until then
+  (`handleExactHit()` in `find-target-content-and-locale.ts`), and XP sends a cache invalidation event at that time.
+- **XP's main branch leaves versions that were never public out of its list, and the branches that the replay needs
+  don't.** navikt/nav-enonicxp#2693, from 2026-11-06, removes a version that is scheduled for a later time, and a
+  version whose next version was saved before the time it was scheduled for (`wasVersionPublic()`). It also lists a
+  version that was published again without a change, after an unpublishing. The branches `archive-replay-support` and
+  `fix-attachment-replay` have main as it was on 2026-10-27, without that change. On those branches, `nodeList` also
+  lists a page whose only version is scheduled for a later time. The replay leaves such versions out itself, from
+  `publishFromTime`. It can't add the version that was published again without a change, because that version is not in
+  the list.
 - **The fingerprint in the URL of an attachment is the SHA-1 of the bytes of the file.** On 2026-12-01, the 96
   attachments that had been fetched from www.nav.no into `captures/` all had the SHA-1 of their bytes as their
   fingerprint. The replay checks each file it fetches against the fingerprint in its link.
@@ -901,9 +1066,12 @@ snapshots that were made with the old rule can therefore be made again with the 
   process exited with code 1 170 seconds after SIGTERM.
 - The tests of the replay are in `test/replay/`. `test/replay/fakeXp.ts` has a `fetch` that answers as XP's four archive
   services and the frontend's `/render-from-props` do, from content with versions that it keeps in memory. A test gives
-  it pages, fragments and files, each with the versions it had and when. `test/replay/run.test.ts` runs
+  it pages, fragments and files, each with the versions it had and when. A version that was published later than it was
+  saved also has the time of its commit, or its `publish.from`. The fake picks content for a time by the time each
+  version was saved, the page itself too, as XP does. `test/replay/run.test.ts` runs
   `node src/replay/run.ts` as a process of its own, against that fake on a local port, into a directory. No test runs
-  against XP itself.
+  against XP itself. `setUp()` in `test/replay/setUp.ts` gives every replay in the tests an audit that keeps its lines
+  in memory. The tests of the audit in OpenSearch run against `fakeOpenSearch()`.
 - A test title states the behaviour in plain words, such as `test('removes empty elements', …)`.
 - `pnpm test` runs Node with `--conditions=development`, which selects the development build of `@itsy/html`. That
   build checks the markup of each `html` template the first time it is rendered. It is also the only build in which
@@ -918,6 +1086,23 @@ snapshots that were made with the old rule can therefore be made again with the 
   time. In the first round, no test failed for 21 of them. Most of the 21 were about where the time of a version ends.
   The first tests had no change to shared content from after the next version of the page, from after the page was
   unpublished, or from before the version. Each of the 21 has a test now, and a test fails for each of the 192.
+- On 2026-12-03, the same was done for the audit of the replay: 133 behaviours were removed, one at a time, from
+  `audit.ts` and from what the audit changed in `replay.ts`, `replayPage.ts`, `renderTimes.ts` and `run.ts`. Writing
+  the list found seven behaviours that no test would have failed for, and the first round found one more: the clock
+  that `createOpenSearchAudit()` uses when none is given. Each of the eight has a test now, and a test fails for each
+  of the 133. A test of whether the replay waits for a line makes the audit slow, with `slowAudit()` from
+  `test/replay/setUp.ts`. An audit in memory stores a line at once, so a replay that doesn't wait for the line stores
+  the same lines, and no test fails.
+- On 2026-12-03, the same was done for the time a version was published: 75 behaviours were removed, one at a time, from
+  `xpClient.ts`, `replayPage.ts`, `renderTimes.ts` and `versionedFiles.ts`. The first round had 65 of them. Writing the
+  list found seven behaviours that no test would have failed for, and the first round found one more: a version of
+  shared content that was saved before a version of the page, and published while that version was the published one.
+  Each of the eight has a test now. Nine more are for a version that XP can't return as of any time at which it was the
+  published one, which got a line of its own in the audit after the first round. The last one is for the comparison in
+  whole seconds. Reading the change again found that the replay compared in milliseconds what XP compares in whole
+  seconds, and the test of it failed before that was corrected. A test fails for each of the 75. The fake XP makes a
+  page for a time from the version that was saved last, as XP does. A replay that asks for a version as of a time after
+  its next version was saved then stores the next version with a time before it was published, and a test fails.
 - A review of the first version found twelve bugs that its tests had missed. The bugs were in the handling of pages that
   move, of captures that run at the same time, and of titles built from several elements. Each bug now has a test that
   failed before the bug was fixed. Those tests follow the comment `Found by a review of the first version` in the test

@@ -1,10 +1,11 @@
 // The replay: lists the pages that XP has, and replays the history of each one into the archive.
 import PQueue from 'p-queue';
 import { messageOf, type Logger, type Sink } from '../ingest.ts';
+import type { Audit, LeftOut } from './audit.ts';
 import { indexNodes } from './nodeIndex.ts';
 import type { Progress } from './progress.ts';
 import { createRenderTimeFinder } from './renderTimes.ts';
-import { createPageReplayer } from './replayPage.ts';
+import { createPageReplayer, type PageOutcome } from './replayPage.ts';
 import { createVersionedFileFetcher } from './versionedFiles.ts';
 import type { XpClient, XpNode } from './xpClient.ts';
 
@@ -65,6 +66,12 @@ export type ReplayOptions = {
 	 * has a snapshot of, is left out.
 	 */
 	progress?: Progress;
+	/**
+	 * @default nothing is recorded
+	 * Where the run stores what it did with each page, and a line for everything that it left out. audit.ts lists the
+	 * lines. `openAuditFile()` and `createOpenSearchAudit()` make it.
+	 */
+	audit?: Audit;
 	/** @default nothing is logged */
 	logger?: Logger;
 };
@@ -74,7 +81,7 @@ export type ReplayOptions = {
  *
  * @example
  * ```ts
- * { pages: 3, replayed: 2, alreadyReplayed: 1, failed: 0, versions: 5, renders: 7, stored: 6, unchanged: 1, skipped: 0, filesStored: 2, filesMissing: 0 }
+ * { pages: 3, replayed: 2, alreadyReplayed: 1, failed: 0, versions: 5, renders: 7, stored: 6, unchanged: 1, skipped: 0, leftOut: 0, filesStored: 2, filesMissing: 0 }
  * ```
  */
 export type ReplayReport = {
@@ -91,6 +98,8 @@ export type ReplayReport = {
 	stored: number;
 	unchanged: number;
 	skipped: number;
+	/** How many lines the run stored in the audit for something that it left out */
+	leftOut: number;
 	filesStored: number;
 	filesMissing: number;
 	/** Why the run stopped before it had gone through every page. Missing when it went through them all. */
@@ -98,6 +107,7 @@ export type ReplayReport = {
 };
 
 const SILENT_LOGGER: Logger = { info: () => {}, warn: () => {}, error: () => {} };
+const NO_AUDIT: Audit = { record: async () => {} };
 
 /**
  * Replays the history that XP has into the archive: for each page that XP lists as published, it goes through the
@@ -112,7 +122,14 @@ const SILENT_LOGGER: Logger = { info: () => {}, warn: () => {}, error: () => {} 
  * A page that was stopped in the middle is continued after its latest snapshot.
  *
  * It never rejects for one page: a page that can't be replayed is counted as `failed`, and the run goes on. It rejects
- * when XP can't list its locales or its content.
+ * when XP can't list its locales or its content. It also rejects when a line of the audit that is not about one of the
+ * pages can't be stored: the first line of the run, or the line for an id in `contentIds` that XP lists no page for.
+ *
+ * With `audit`, the run stores a line when it starts, a line for everything that it leaves out, a line for each page
+ * when it is done with the page, and a line when it ends. The comment at the top of audit.ts has what is in each line.
+ * A page that is still in the queue when the run stops gets no line: the last line of the run has the number of those
+ * pages, as `notStarted`. A page gets its line before it is recorded in `progress`. If the line can't be stored, the
+ * page counts as `failed`, and a later run goes through it again.
  *
  * @example
  * ```ts
@@ -123,7 +140,7 @@ const SILENT_LOGGER: Logger = { info: () => {}, warn: () => {}, error: () => {} 
  * 	publicOrigin: 'https://www.nav.no',
  * 	progress: await openProgress('replay-dev/replay-progress.jsonl'),
  * });
- * // { pages: 3, replayed: 3, alreadyReplayed: 0, failed: 0, versions: 6, renders: 9, stored: 9, unchanged: 0, skipped: 0, filesStored: 0, filesMissing: 0 }
+ * // { pages: 3, replayed: 3, alreadyReplayed: 0, failed: 0, versions: 6, renders: 9, stored: 9, unchanged: 0, skipped: 0, leftOut: 0, filesStored: 0, filesMissing: 0 }
  * ```
  */
 export const runReplay = async ({
@@ -139,24 +156,61 @@ export const runReplay = async ({
 	concurrency = 1,
 	maxFailuresInARow = 10,
 	progress,
+	audit = NO_AUDIT,
 	logger = SILENT_LOGGER,
 }: ReplayOptions): Promise<ReplayReport> => {
-	const localesToReplay = locales ?? (await xp.locales());
-	// Shared content that is not localized in the layer of a page is read from the default layer, and its type is
-	// read from the list of that layer
-	const localesToList = followSharedContent ? [...new Set([...localesToReplay, defaultLocale])] : localesToReplay;
+	// The first thing the run does. A run that is killed while XP lists its content has then left a line.
+	await audit.record({
+		kind: 'run-started',
+		settings: {
+			publicOrigin,
+			defaultLocale,
+			...(locales ? { locales } : {}),
+			...(contentIds ? { contentIds } : {}),
+			...(maxPages === undefined ? {} : { maxPages }),
+			followSharedContent,
+			skipFailedRenders,
+			concurrency,
+			maxFailuresInARow,
+		},
+	});
 
-	// Listing a layer takes minutes, and no page is replayed before every layer is listed. A line is logged for each
-	// answer from XP, so that the log shows what the replay is doing in that time.
-	const nodes: XpNode[] = [];
-	for (const locale of localesToList) {
-		logger.info('Listing the content of a layer in XP', { locale });
-		// oxlint-disable-next-line no-await-in-loop -- one request to XP at a time
-		const listed = await xp.listNodes(locale, (count) => {
-			logger.info('Listing the content of a layer in XP', { locale, listed: count });
-		});
-		for (const node of listed) nodes.push(node);
-	}
+	// Stores the last line of the run. It doesn't reject: when the line can't be stored, the run has still done what
+	// the line would have described. A run that has a first line and no last line was killed, or could not store it.
+	const recordEnd = async (line: Record<string, unknown>): Promise<void> => {
+		try {
+			await audit.record({ kind: 'run-ended', ...line });
+		} catch (error) {
+			logger.error('Could not store the last line of the run in the audit', { reason: messageOf(error) });
+		}
+	};
+
+	// Returns the layers to replay the pages of, and the content of every layer that the replay reads from
+	const listContent = async (): Promise<{ localesToReplay: string[]; nodes: XpNode[] }> => {
+		const localesToReplay = locales ?? (await xp.locales());
+		// Shared content that is not localized in the layer of a page is read from the default layer, and its type is
+		// read from the list of that layer
+		const localesToList = followSharedContent ? [...new Set([...localesToReplay, defaultLocale])] : localesToReplay;
+
+		// Listing a layer takes minutes, and no page is replayed before every layer is listed. A line is logged for
+		// each answer from XP, so that the log shows what the replay is doing in that time.
+		const nodes: XpNode[] = [];
+		for (const locale of localesToList) {
+			logger.info('Listing the content of a layer in XP', { locale });
+			// oxlint-disable-next-line no-await-in-loop -- one request to XP at a time
+			const listed = await xp.listNodes(locale, (count) => {
+				logger.info('Listing the content of a layer in XP', { locale, listed: count });
+			});
+			for (const node of listed) nodes.push(node);
+		}
+		return { localesToReplay, nodes };
+	};
+
+	const { localesToReplay, nodes } = await listContent().catch(async (error: unknown) => {
+		// The run replays nothing. Its last line has the reason, as the last line of a run that stopped later has.
+		await recordEnd({ stopped: messageOf(error) });
+		throw error;
+	});
 
 	const wantedIds = contentIds && new Set(contentIds);
 	const listedPages = nodes.filter(
@@ -167,8 +221,29 @@ export const runReplay = async ({
 	);
 	const pages = maxPages === undefined ? listedPages : listedPages.slice(0, maxPages);
 	logger.info('Replay started', { locales: localesToReplay, listed: nodes.length, pages: pages.length });
+
+	const report: ReplayReport = {
+		pages: pages.length,
+		replayed: 0,
+		alreadyReplayed: 0,
+		failed: 0,
+		versions: 0,
+		renders: 0,
+		stored: 0,
+		unchanged: 0,
+		skipped: 0,
+		leftOut: 0,
+		filesStored: 0,
+		filesMissing: 0,
+	};
+
+	const notListed: LeftOut = { what: 'page', reason: 'not-listed' };
 	for (const id of wantedIds ?? []) {
-		if (!listedPages.some((page) => page.id === id)) logger.warn('XP lists no page with this content id', { id });
+		if (listedPages.some((page) => page.id === id)) continue;
+		// oxlint-disable-next-line no-await-in-loop -- the lines of a run are stored in order
+		await audit.record({ kind: 'left-out', contentId: id, ...notListed });
+		report.leftOut += 1;
+		logger.warn('XP lists no page with this content id', { id });
 	}
 
 	const nodeIndex = indexNodes(nodes, defaultLocale);
@@ -185,22 +260,10 @@ export const runReplay = async ({
 		}),
 		fetchFileAsOf: createVersionedFileFetcher({ xp, nodes: nodeIndex }),
 		skipFailedRenders,
+		audit,
 		logger,
 	});
 
-	const report: ReplayReport = {
-		pages: pages.length,
-		replayed: 0,
-		alreadyReplayed: 0,
-		failed: 0,
-		versions: 0,
-		renders: 0,
-		stored: 0,
-		unchanged: 0,
-		skipped: 0,
-		filesStored: 0,
-		filesMissing: 0,
-	};
 	const queue = new PQueue({ concurrency });
 	let failuresInARow = 0;
 
@@ -215,39 +278,73 @@ export const runReplay = async ({
 		queue.clear();
 	};
 
-	// Replays one page, unless an earlier run replayed it to the end, and adds its outcome to the report.
-	// `number` is the place of the page in the list, for the log.
+	// Replays one page, unless an earlier run replayed it to the end, adds its outcome to the report, and stores the
+	// line of the page in the audit. `number` is the place of the page in the list, for the log.
 	const replayOne = async (page: XpNode, number: number): Promise<void> => {
 		const key = `${page.id}:${page.locale}`;
+		// What the replay of the page did. It is undefined until the page has been replayed.
+		let outcome: PageOutcome | undefined;
+		// A page gets one line in a run
+		let hasLine = false;
+
+		// Stores the line of the page: what was done with it, the counts of the page if it was replayed, and, for a
+		// page that stopped, the reason as `detail`.
+		const recordPage = async (result: 'replayed' | 'stopped' | 'already-replayed', detail?: string): Promise<void> => {
+			const { error: _, ...counts } = outcome ?? {};
+			const line = { kind: 'page', key, path: page.publicPath, outcome: result, ...counts } as const;
+			await audit.record(detail === undefined ? line : { ...line, detail });
+			hasLine = true;
+		};
+
 		try {
 			// The archive is asked as well. If it has no snapshot of the page, the record of the page is from another
 			// archive, or from before this one was emptied, and the page is replayed.
 			if (progress?.isDone(key) && (await sink.latestSnapshot(key))) {
+				await recordPage('already-replayed');
 				report.alreadyReplayed += 1;
 				return;
 			}
 
-			const { error, ...counts } = await replayPage(page);
+			outcome = await replayPage(page);
+			const { error, ...counts } = outcome;
 			report.versions += counts.versions;
 			report.renders += counts.renders;
 			report.stored += counts.stored;
 			report.unchanged += counts.unchanged;
 			report.skipped += counts.skipped;
+			report.leftOut += counts.leftOut;
 			report.filesStored += counts.filesStored;
 			report.filesMissing += counts.filesMissing;
 			if (error !== undefined) {
+				await recordPage('stopped', error);
 				countFailure(error);
 				return;
 			}
 
+			// The line is stored before the page is recorded as done. A page that is recorded as done is not replayed
+			// again, so it would never get the line. If the progress then can't be recorded, the page has the line
+			// `replayed` and is counted as `failed`: every version of it was replayed, and a later run goes through it
+			// again.
+			await recordPage('replayed');
 			await progress?.markDone(key);
 			report.replayed += 1;
 			failuresInARow = 0;
 			logger.info('Page replayed', { ...counts, path: page.publicPath, page: number, of: pages.length });
 		} catch (error) {
-			// The sink could not be read, or the progress could not be recorded
-			logger.error('Could not replay a page', { key, reason: messageOf(error) });
-			countFailure(messageOf(error));
+			// The sink could not be read, the line of the page could not be stored, or the progress could not be
+			// recorded
+			const reason = messageOf(error);
+			logger.error('Could not replay a page', { key, reason });
+			countFailure(reason);
+			if (hasLine) return;
+
+			// The page gets the line `stopped`: a later run goes through it again. The reason is the reason its replay
+			// stopped, when it did, and not the reason the line could not be stored the first time.
+			try {
+				await recordPage('stopped', outcome?.error ?? reason);
+			} catch (auditError) {
+				logger.error('Could not store the line of a page in the audit', { key, reason: messageOf(auditError) });
+			}
 		}
 	};
 
@@ -258,5 +355,10 @@ export const runReplay = async ({
 	await queue.onIdle();
 
 	if (report.stopped !== undefined) logger.error('Replay stopped', { reason: report.stopped });
+	await recordEnd({
+		...report,
+		// The pages that were still in the queue when the run stopped. They have no line of their own.
+		notStarted: report.pages - report.replayed - report.alreadyReplayed - report.failed,
+	});
 	return report;
 };

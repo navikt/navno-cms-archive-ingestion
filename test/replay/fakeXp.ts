@@ -27,6 +27,13 @@ export type FakeVersion = {
 	/** When the content was unpublished after this version */
 	unpublishedTime?: string;
 	/**
+	 * The time of the commit that published the version, when it was published later than it was saved. XP lists it as
+	 * `committedTime`.
+	 */
+	committedTime?: string;
+	/** The `publish.from` of the version, when it was scheduled for a later time. XP lists it as `publishFromTime`. */
+	publishFrom?: string;
+	/**
 	 * Where the site served this version, when that is not the `publicPath` of the content. Null for a version that XP
 	 * has render props for and no public path, as when the content had a type that is not a page.
 	 */
@@ -90,6 +97,12 @@ const sha1 = (text: string) => createHash('sha1').update(text).digest('hex');
  * - Every request needs the secret. XP answers 401 without it, and the frontend 404.
  * - `content` lists the versions newest first, and returns a version with what it uses as it was at `time`. It reads
  *   times in whole seconds.
+ * - `content` lists every version that it is given, also one that was never public: the fake leaves no version out
+ *   for its times. A version has the `committedTime` and the `publishFromTime` that the test gave it.
+ * - `content` picks content for a time by the time each version was saved, and not by the time it was published. That
+ *   goes for what a version uses, and for the page itself: the render props for a time are made from the version of
+ *   the page that was saved last at that time, whatever version was asked for. The raw content and the public path are
+ *   those of the version that was asked for.
  * - In a layer where content is not localized, `content` lists only the latest version.
  * - The render props of an office page have its editorial page as `editorial`. XP finds that page with a query, so
  *   the fields of `editorial` itself are as they are now, and its content is as it was at `time`.
@@ -150,7 +163,8 @@ export const fakeXp = (
 	const contentOf = (id: string) =>
 		contents.find((content) => content.id === id || content.versions.some((version) => version.nodeId === id));
 
-	// The version that was the published one at a time: the last one that was saved at or before it
+	// The version that XP picks for a time: the last one that was saved at or before it, also when that version was
+	// published later
 	const versionAt = (content: FakeContent, time: string) =>
 		content.versions.findLast((version) => seconds(version.time) <= seconds(time));
 
@@ -185,6 +199,9 @@ export const fakeXp = (
 			return json({ msg: 'Parameter time can only be used together with versionId' }, 400);
 
 		const time = params.get('time') ?? version.time;
+		// The version that the render props are made from. With `time`, XP looks the page up by its id as of that
+		// time, and finds the oldest version for a time before the first one.
+		const renderedVersion = params.has('time') ? (versionAt(content, time) ?? content.versions[0] ?? version) : version;
 		const publicPath = version.publicPath === null ? undefined : (version.publicPath ?? content.publicPath);
 		const editorial = content.editorial === undefined ? undefined : contentOf(content.editorial);
 		const isLocalized = localesOf(content).includes(locale) || version.locale === locale;
@@ -204,7 +221,7 @@ export const fakeXp = (
 					? {
 							_id: version.nodeId ?? content.id,
 							type: content.type,
-							data: { html: withContentAt(version.html ?? '', time) },
+							data: { html: withContentAt(renderedVersion.html ?? '', time) },
 							...(editorial && {
 								editorial: {
 									_id: editorial.id,
@@ -224,6 +241,8 @@ export const fakeXp = (
 						timestamp: candidate.time,
 					};
 					if (candidate.unpublishedTime) listedVersion.unpublishedTime = candidate.unpublishedTime;
+					if (candidate.committedTime) listedVersion.committedTime = candidate.committedTime;
+					if (candidate.publishFrom) listedVersion.publishFromTime = candidate.publishFrom;
 					return listedVersion;
 				})
 				.toReversed(),

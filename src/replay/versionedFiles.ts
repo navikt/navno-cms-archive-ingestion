@@ -43,7 +43,8 @@ export type VersionedFileFetcherOptions = {
  *
  * The live ingester fetches a file from the site by its URL. The replay can't: XP ignores the fingerprint in the URL,
  * so the site answers the URL of a replaced file with the file as it is today. The replay asks XP's `attachment`
- * service for the version of the file that was the published one at the time.
+ * service for the version of the file from the time: the last one that was saved at or before it. Only the versions
+ * that have been the published one are fetched, so the archive gets no file that the site has not served.
  *
  * When every version that XP has of the file is from after the time, the oldest one is fetched. XP's history of a
  * file can start after the version of the page that links to it. On 2026-12-01 a page in dev had one version, from
@@ -82,17 +83,18 @@ export const createVersionedFileFetcher = ({ xp, nodes }: VersionedFileFetcherOp
 			if (!attachment) throw new Error(`${fileUrl} is not an attachment in XP`);
 
 			const versions = await versionsOf(attachment.id, nodes.layerOf(attachment.id, locale));
-			// The version that was the published one at `time`: the last one that was saved at or before it. When
-			// every version is from after `time`, it is the oldest one. The check of the fingerprint below decides
-			// whether that version is the file the link points to.
-			const version = versions.findLast((candidate) => candidate.time <= time) ?? versions[0];
+			// The version from `time`: the last one that was saved at or before it. XP picks the content that a page
+			// uses for a time in the same way, by the time each version was saved. When every version is from after
+			// `time`, it is the oldest one. The check of the fingerprint below decides whether that version is the
+			// file the link points to.
+			const version = versions.findLast((candidate) => candidate.savedAt <= time) ?? versions[0];
 			if (!version) throw new Error('XP lists no version of the file');
 
 			const { bytes, mediaType } = await xp.attachment(version.contentId, version.locale, version.id);
 			const sha1 = createHash('sha1').update(bytes).digest('hex');
 			if (sha1 !== attachment.fingerprint) {
 				throw new Error(
-					`The link has the fingerprint ${attachment.fingerprint}, and the version of the file from ${version.time} has ${sha1}`
+					`The link has the fingerprint ${attachment.fingerprint}, and the version of the file from ${version.savedAt} has ${sha1}`
 				);
 			}
 

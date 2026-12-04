@@ -67,6 +67,22 @@ const snapshotsIn = async (dir: string) => {
 	return perPage.flat().toSorted((a, b) => Number(a.number) - Number(b.number));
 };
 
+// The lines of the audit that a run into a directory stored in that directory. Each line is parsed, and is given
+// without the two times that the audit adds to a line, which are in `times`.
+const auditIn = async (dir: string) => {
+	const parsed = (await readFile(join(dir, 'replay-audit.jsonl'), 'utf8'))
+		.split('\n')
+		.filter((line) => line !== '')
+		.map((line) => JSON.parse(line) as { run: string; at: string; [field: string]: unknown });
+	return {
+		lines: parsed.map((line) => {
+			const { run: _, at: __, ...fields } = line;
+			return fields;
+		}),
+		times: parsed.map(({ run: startOfRun, at }) => ({ run: startOfRun, at })),
+	};
+};
+
 const contents = () => [
 	{
 		id: PAGE,
@@ -87,7 +103,7 @@ const contents = () => [
 	},
 ];
 
-test('`node src/replay/run.ts` replays into a directory, records its progress, and stores nothing when it is run again', async (t) => {
+test('`node src/replay/run.ts` replays into a directory, records its progress and its audit, and stores nothing when it is run again', async (t) => {
 	const xp = fakeXp(contents());
 	const origin = await serve(t, xp);
 	const dir = await mkdtemp(join(tmpdir(), 'replay-'));
@@ -111,6 +127,37 @@ test('`node src/replay/run.ts` replays into a directory, records its progress, a
 	assert.deepEqual(await snapshotsIn(dir), expected);
 	assert.equal(await readFile(join(dir, 'replay-progress.jsonl'), 'utf8'), `{"done":"${PAGE}:no"}\n`);
 	assert.match(await readFile(join(dir, 'index.html'), 'utf8'), /<td>https:\/\/www\.nav\.no\/dagpenger<\/td>/);
+	// The audit is a file next to the snapshots: the run started, was done with its one page, and ended
+	const counts = {
+		versions: 2,
+		renders: 3,
+		stored: 3,
+		unchanged: 0,
+		skipped: 0,
+		leftOut: 0,
+		filesStored: 0,
+		filesMissing: 0,
+	};
+	const firstRun = await auditIn(dir);
+	assert.deepEqual(firstRun.lines, [
+		{
+			kind: 'run-started',
+			settings: {
+				publicOrigin: 'https://www.nav.no',
+				defaultLocale: 'no',
+				followSharedContent: true,
+				skipFailedRenders: false,
+				concurrency: 1,
+				maxFailuresInARow: 10,
+			},
+		},
+		{ kind: 'page', key: `${PAGE}:no`, path: '/dagpenger', outcome: 'replayed', ...counts },
+		{ kind: 'run-ended', pages: 1, replayed: 1, alreadyReplayed: 0, failed: 0, ...counts, notStarted: 0 },
+	]);
+	// Every line has the time the run started, and the time the line was stored
+	const [{ run: startOfFirstRun } = { run: '' }] = firstRun.times;
+	assert.match(startOfFirstRun, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+	assert.ok(firstRun.times.every(({ run: startOfRun, at }) => startOfRun === startOfFirstRun && startOfRun <= at));
 
 	const rendersInFirstRun = xp.requestsTo('render').length;
 	assert.equal(await run(env), 0);
@@ -118,6 +165,26 @@ test('`node src/replay/run.ts` replays into a directory, records its progress, a
 	assert.deepEqual(await snapshotsIn(dir), expected);
 	// The page was recorded as replayed to the end, so it was not rendered again
 	assert.equal(xp.requestsTo('render').length, rendersInFirstRun);
+	// The lines of the second run come after the lines of the first, which are as they were
+	const bothRuns = await auditIn(dir);
+	assert.deepEqual(bothRuns.lines.slice(0, 3), firstRun.lines);
+	assert.deepEqual(bothRuns.times.slice(0, 3), firstRun.times);
+	assert.deepEqual(bothRuns.lines.slice(4), [
+		{ kind: 'page', key: `${PAGE}:no`, path: '/dagpenger', outcome: 'already-replayed' },
+		{
+			kind: 'run-ended',
+			pages: 1,
+			replayed: 0,
+			alreadyReplayed: 1,
+			failed: 0,
+			...counts,
+			versions: 0,
+			renders: 0,
+			stored: 0,
+			notStarted: 0,
+		},
+	]);
+	assert.ok((bothRuns.times[3]?.run ?? '') > startOfFirstRun);
 });
 
 test('`node src/replay/run.ts` exits with code 1 when a page could not be replayed, and when a variable is missing', async (t) => {
@@ -138,6 +205,21 @@ test('`node src/replay/run.ts` exits with code 1 when a page could not be replay
 	assert.equal(await run(env), 1);
 	assert.deepEqual(await snapshotsIn(dir), []);
 	assert.equal(await readFile(join(dir, 'replay-progress.jsonl'), 'utf8'), '');
+	// The audit has the page that stopped, with the reason
+	const { lines } = await auditIn(dir);
+	assert.deepEqual(
+		lines.map(({ kind, outcome, detail, failed }) => ({ kind, outcome, detail, failed })),
+		[
+			{ kind: 'run-started', outcome: undefined, detail: undefined, failed: undefined },
+			{
+				kind: 'page',
+				outcome: 'stopped',
+				detail: `The frontend answered 400 when rendering ${PAGE}: Fake failure`,
+				failed: undefined,
+			},
+			{ kind: 'run-ended', outcome: undefined, detail: undefined, failed: 1 },
+		]
+	);
 
 	const { XP_ORIGIN: _, ...withoutXpOrigin } = env;
 	assert.equal(await run(withoutXpOrigin), 1);

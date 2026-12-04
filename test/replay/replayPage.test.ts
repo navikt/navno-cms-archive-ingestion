@@ -6,7 +6,17 @@ import { describe, test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import type { PageSnapshot } from '../../src/ingest.ts';
 import { createPageReplayer } from '../../src/replay/replayPage.ts';
-import { FILE, FRAGMENT, GLOBAL_VALUE, linkTo, OTHER_PAGE, PAGE, PAGE_TYPE, PUBLIC_ORIGIN } from './fakeXp.ts';
+import {
+	FILE,
+	FRAGMENT,
+	GLOBAL_VALUE,
+	linkTo,
+	OTHER_PAGE,
+	PAGE,
+	PAGE_TYPE,
+	PUBLIC_ORIGIN,
+	type FakeVersion,
+} from './fakeXp.ts';
 import { setUp } from './setUp.ts';
 
 const KEY = `${PAGE}:no`;
@@ -51,13 +61,28 @@ const threeVersions = () =>
 	]);
 
 // A PDF in XP with the versions that are given
-const file = (versions: { id: string; time: string; bytes: string }[]) => ({
+const file = (versions: FakeVersion[]) => ({
 	id: FILE,
 	type: 'media:document',
 	fileName: 'tall.pdf',
 	mediaType: 'application/pdf',
 	versions,
 });
+
+// A page that was unpublished on 20 January. Its next version was scheduled on 1 February for 1 March, and the page
+// was unpublished again on 10 February. It was published on 1 April.
+const withACancelledSchedule = () =>
+	page([
+		{ id: 'v1', time: JANUARY, html: '<p>Første</p>', unpublishedTime: '2026-01-20T00:00:00Z' },
+		{ id: 'v2', time: FEBRUARY, publishFrom: MARCH, html: '<p>Planlagt</p>', unpublishedTime: '2026-02-10T00:00:00Z' },
+		{ id: 'v3', time: APRIL, html: '<p>Tredje</p>' },
+	]);
+
+// A page with one version, from 1 January, that uses the fragment
+const pageWithFragment = () => page([{ id: 'v1', time: JANUARY, html: `<h1>Dagpenger</h1>{${FRAGMENT}}` }]);
+
+// A page with one version, from 1 March, that links to the file
+const pageWithLink = () => page([{ id: 'v1', time: MARCH, html: `<p><a href="{file:${FILE}}">Tall</a></p>` }]);
 
 describe('replaying the versions of a page', () => {
 	test('stores a snapshot for each version, oldest first, dated with the time of the version', async () => {
@@ -88,6 +113,7 @@ describe('replaying the versions of a page', () => {
 			stored: 2,
 			unchanged: 0,
 			skipped: 0,
+			leftOut: 0,
 			filesStored: 0,
 			filesMissing: 0,
 		});
@@ -410,6 +436,361 @@ describe('a page that moves or is unpublished', () => {
 	});
 });
 
+describe('a version that was published later than it was saved', () => {
+	test('gets a snapshot with the time of the commit that published it, and is asked for as of that time', async () => {
+		const { replay, sink, xp, history } = setUp([
+			page([
+				{ id: 'v1', time: JANUARY, html: '<p>Første</p>' },
+				// Saved on 1 February, and published on 10 February
+				{ id: 'v2', time: FEBRUARY, committedTime: '2026-02-10T08:00:00.500Z', html: '<p>Andre</p>' },
+			]),
+		]);
+
+		await replay();
+
+		assert.deepEqual(history(KEY), [
+			{ capturedAt: JANUARY, status: 'page', html: '<main><p>Første</p></main>' },
+			{ capturedAt: '2026-02-10T08:00:00.500Z', status: 'page', html: '<main><p>Andre</p></main>' },
+		]);
+		// The version of a snapshot has the time XP has for the version, which is the time it was saved
+		assert.deepEqual((sink.snapshots[1] as PageSnapshot).version, { id: 'v2', time: FEBRUARY });
+		assert.deepEqual(
+			xp.requestsTo('content').map(({ params }) => params.time),
+			[undefined, '2026-01-01T00:00:00Z', '2026-02-10T08:00:00Z']
+		);
+	});
+
+	test('gets a snapshot with the time it was scheduled for, when it was scheduled', async () => {
+		const { replay, history } = setUp([
+			// Saved and scheduled on 1 January, for 1 February
+			page([{ id: 'v1', time: JANUARY, publishFrom: FEBRUARY, html: '<p>Planlagt</p>' }]),
+		]);
+
+		await replay();
+
+		assert.deepEqual(history(KEY), [{ capturedAt: FEBRUARY, status: 'page', html: '<main><p>Planlagt</p></main>' }]);
+	});
+
+	test('is rendered with shared content as it was when the version was published, and not at a change from before that', async () => {
+		const { replay, history } = setUp([
+			// Saved on 1 January, and published on 1 March. The fragment was changed on 1 February.
+			page([{ id: 'v1', time: JANUARY, committedTime: MARCH, html: `<h1>Dagpenger</h1>{${FRAGMENT}}` }]),
+			contactBox,
+		]);
+
+		const report = await replay();
+
+		assert.deepEqual(history(KEY), [
+			{ capturedAt: MARCH, status: 'page', html: '<main><h1>Dagpenger</h1><p>Ring 55 55 33 34</p></main>' },
+		]);
+		assert.equal(report.renders, 1);
+	});
+
+	test('leaves the version before it as the published one until then, and does not render that version as of a time after the next one was saved', async () => {
+		const { replay, sink, history, leftOut, xp, slowAudit } = setUp([
+			page([
+				{ id: 'v1', time: JANUARY, html: `<h1>Dagpenger</h1>{${FRAGMENT}}` },
+				// Saved on 1 March, and published on 10 March
+				{
+					id: 'v2',
+					time: MARCH,
+					committedTime: '2026-03-10T00:00:00Z',
+					html: `<h1>Dagpenger i dag</h1>{${FRAGMENT}}`,
+				},
+			]),
+			{
+				...contactBox,
+				versions: [
+					...contactBox.versions,
+					// The fragment was changed again at the time the second version of the page was saved, and on 5 March
+					{ id: 'f3', time: MARCH, html: '<p>Ring 55 55 33 35</p>' },
+					{ id: 'f4', time: '2026-03-05T00:00:00Z', html: '<p>Ring 55 55 33 36</p>' },
+				],
+			},
+		]);
+		const notWaitedFor = slowAudit();
+
+		const report = await replay();
+
+		assert.deepEqual(history(KEY), [
+			{ capturedAt: JANUARY, status: 'page', html: '<main><h1>Dagpenger</h1><p>Ring 55 55 33 33</p></main>' },
+			{ capturedAt: FEBRUARY, status: 'page', html: '<main><h1>Dagpenger</h1><p>Ring 55 55 33 34</p></main>' },
+			// Visitors got the first version with the new fragment from 1 March to 10 March. XP makes the page for
+			// those times from the second version, so they are not rendered.
+			{
+				capturedAt: '2026-03-10T00:00:00.000Z',
+				status: 'page',
+				html: '<main><h1>Dagpenger i dag</h1><p>Ring 55 55 33 36</p></main>',
+			},
+		]);
+		assert.deepEqual(
+			sink.snapshots.map((snapshot) => (snapshot as PageSnapshot).version?.id),
+			['v1', 'v1', 'v2']
+		);
+		assert.deepEqual(leftOut(), [
+			{ key: KEY, path: '/dagpenger', what: 'render', reason: 'next-version-saved', version: 'v1', asOf: MARCH },
+			{
+				key: KEY,
+				path: '/dagpenger',
+				what: 'render',
+				reason: 'next-version-saved',
+				version: 'v1',
+				asOf: '2026-03-05T00:00:00.000Z',
+			},
+		]);
+		assert.equal(report.skipped, 2);
+		assert.equal(report.leftOut, 2);
+		assert.equal(report.renders, 3);
+		assert.deepEqual(notWaitedFor, []);
+		assert.deepEqual(
+			xp.requestsTo('content').flatMap(({ params }) => (params.versionId === 'v1' ? [params.time] : [])),
+			['2026-01-01T00:00:00Z', '2026-02-01T00:00:00Z']
+		);
+	});
+
+	test('is not rendered as of a time in the same second as its next version was saved, because XP reads a time in whole seconds', async () => {
+		const { replay, history, leftOut } = setUp([
+			page([
+				{ id: 'v1', time: JANUARY, html: `<h1>Dagpenger</h1>{${FRAGMENT}}` },
+				// Saved 0.7 seconds into 1 March, and published on 10 March
+				{
+					id: 'v2',
+					time: '2026-03-01T00:00:00.700Z',
+					committedTime: '2026-03-10T00:00:00Z',
+					html: `<h1>Dagpenger i dag</h1>{${FRAGMENT}}`,
+				},
+			]),
+			{
+				...contactBox,
+				versions: [
+					...contactBox.versions,
+					// The fragment was changed 0.2 seconds into 1 March: before the second version of the page was saved,
+					// and in the same second
+					{ id: 'f3', time: '2026-03-01T00:00:00.200Z', html: '<p>Ring 55 55 33 35</p>' },
+				],
+			},
+		]);
+
+		await replay();
+
+		// For 1 March at 00:00:00, XP makes the page from the second version, which was published on 10 March
+		assert.deepEqual(history(KEY), [
+			{ capturedAt: JANUARY, status: 'page', html: '<main><h1>Dagpenger</h1><p>Ring 55 55 33 33</p></main>' },
+			{ capturedAt: FEBRUARY, status: 'page', html: '<main><h1>Dagpenger</h1><p>Ring 55 55 33 34</p></main>' },
+			{
+				capturedAt: '2026-03-10T00:00:00.000Z',
+				status: 'page',
+				html: '<main><h1>Dagpenger i dag</h1><p>Ring 55 55 33 35</p></main>',
+			},
+		]);
+		assert.deepEqual(leftOut(), [
+			{
+				key: KEY,
+				path: '/dagpenger',
+				what: 'render',
+				reason: 'next-version-saved',
+				version: 'v1',
+				asOf: '2026-03-01T00:00:00.200Z',
+			},
+		]);
+	});
+
+	test('is left out when it was scheduled, and the next version was saved before that time and published after it', async () => {
+		const { replay, history, leftOut, xp, lines, slowAudit } = setUp([
+			page([
+				// Scheduled on 1 January, for 1 March
+				{ id: 'v1', time: JANUARY, publishFrom: MARCH, html: '<p>Planlagt</p>' },
+				// An edit of it that was saved on 1 February, and published on 1 April
+				{ id: 'v2', time: FEBRUARY, committedTime: APRIL, publishFrom: MARCH, html: '<p>Endret</p>' },
+			]),
+		]);
+		const notWaitedFor = slowAudit();
+
+		const report = await replay();
+
+		// The first version was the published one from 1 March to 1 April. XP makes the page for 1 March from the
+		// second version.
+		assert.deepEqual(history(KEY), [{ capturedAt: APRIL, status: 'page', html: '<main><p>Endret</p></main>' }]);
+		assert.deepEqual(leftOut(), [
+			{ key: KEY, path: '/dagpenger', what: 'version', reason: 'next-version-saved', version: 'v1', asOf: MARCH },
+		]);
+		assert.equal(report.skipped, 1);
+		assert.equal(report.leftOut, 1);
+		assert.deepEqual(notWaitedFor, []);
+		assert.deepEqual(
+			xp.requestsTo('content').map(({ params }) => params.versionId),
+			[undefined, 'v2']
+		);
+		assert.deepEqual(
+			lines.filter(({ level }) => level === 'warn'),
+			[
+				{
+					level: 'warn',
+					message: 'XP can not return a version as it was when it was the published one. It was left out.',
+					details: [{ key: KEY, version: 'v1', asOf: MARCH }],
+				},
+			]
+		);
+	});
+
+	test('is rendered as of the time it was published only, when the times to render it at can not be found, with skipFailedRenders', async () => {
+		const { client, sink, history, xp } = setUp([
+			// Saved on 1 January, and published on 1 February
+			page([{ id: 'v1', time: JANUARY, committedTime: FEBRUARY, html: '<p>Tekst</p>' }]),
+		]);
+		const replayPage = createPageReplayer({
+			xp: client,
+			sink,
+			publicOrigin: PUBLIC_ORIGIN,
+			renderTimesOf: async () => {
+				throw new Error('Fant ikke tidene');
+			},
+			fetchFileAsOf: () => async () => {
+				throw new Error('The page links to no file');
+			},
+			skipFailedRenders: true,
+		});
+
+		await replayPage({ id: PAGE, locale: 'no' });
+
+		assert.deepEqual(
+			history(KEY).map(({ capturedAt }) => capturedAt),
+			[FEBRUARY]
+		);
+		assert.deepEqual(
+			xp.requestsTo('content').map(({ params }) => params.time),
+			[undefined, '2026-02-01T00:00:00Z']
+		);
+	});
+
+	test('has the time it was published in its line of the audit, when it is not a page and when XP fails for it', async () => {
+		const { replay, leftOut, xp } = setUp([
+			page([
+				{ id: 'v1', time: JANUARY, committedTime: '2026-01-10T00:00:00Z', html: '<p>Lenke</p>', notAPage: true },
+				{ id: 'v2', time: FEBRUARY, committedTime: '2026-02-10T00:00:00Z', html: '<p>Side</p>' },
+			]),
+		]);
+		xp.fail('versionId=v2', 500);
+
+		await replay({ skipFailedRenders: true });
+
+		assert.deepEqual(
+			leftOut().map(({ reason, version, asOf }) => ({ reason, version, asOf })),
+			[
+				{ reason: 'not-a-page', version: 'v1', asOf: '2026-01-10T00:00:00.000Z' },
+				{ reason: 'not-read', version: 'v2', asOf: '2026-02-10T00:00:00.000Z' },
+			]
+		);
+	});
+
+	test('gets a "gone" snapshot at the time the page was unpublished after it', async () => {
+		const { replay, history } = setUp([
+			page([
+				// Saved on 1 January, published on 1 February, and unpublished on 1 March
+				{ id: 'v1', time: JANUARY, committedTime: FEBRUARY, html: '<p>Tekst</p>', unpublishedTime: MARCH },
+			]),
+		]);
+
+		await replay();
+
+		assert.deepEqual(
+			history(KEY).map(({ capturedAt, status }) => `${status} ${capturedAt}`),
+			[`page ${FEBRUARY}`, `gone ${MARCH}`]
+		);
+	});
+});
+
+describe('a version that has never been the published one', () => {
+	test('is left out with a line when it was scheduled, and the page was unpublished before that time', async () => {
+		const { replay, history, leftOut, xp, lines, slowAudit } = setUp([withACancelledSchedule()]);
+		const notWaitedFor = slowAudit();
+
+		const report = await replay();
+
+		assert.deepEqual(
+			history(KEY).map(({ capturedAt, status }) => `${status} ${capturedAt}`),
+			[`page ${JANUARY}`, 'gone 2026-01-20T00:00:00.000Z', `page ${APRIL}`]
+		);
+		assert.deepEqual(leftOut(), [
+			{ key: KEY, path: '/dagpenger', what: 'version', reason: 'never-public', version: 'v2', asOf: MARCH },
+		]);
+		assert.equal(report.versions, 3);
+		assert.equal(report.skipped, 1);
+		assert.equal(report.leftOut, 1);
+		assert.equal(report.renders, 2);
+		assert.deepEqual(notWaitedFor, []);
+		// XP is not asked for the version
+		assert.deepEqual(
+			xp.requestsTo('content').map(({ params }) => params.versionId),
+			[undefined, 'v1', 'v3']
+		);
+		assert.deepEqual(
+			lines.find(({ message }) => message.startsWith('A version has never been the published one'))?.details,
+			[{ key: KEY, version: 'v2', reason: 'never-public' }]
+		);
+	});
+
+	test('gets no line from a later run, when the archive has the page from the time the version was scheduled for, or later', async () => {
+		const laterTime = setUp([withACancelledSchedule()]);
+		const sameTime = setUp([
+			page([
+				{ id: 'v1', time: JANUARY, html: '<p>Første</p>', unpublishedTime: '2026-01-20T00:00:00Z' },
+				// Scheduled for 1 March, and unpublished on 10 February
+				{
+					id: 'v2',
+					time: FEBRUARY,
+					publishFrom: MARCH,
+					html: '<p>Planlagt</p>',
+					unpublishedTime: '2026-02-10T00:00:00Z',
+				},
+				// Published at the very time the version before it was scheduled for
+				{ id: 'v3', time: MARCH, html: '<p>Tredje</p>' },
+			]),
+		]);
+
+		for (const { replay, leftOut } of [laterTime, sameTime]) {
+			// oxlint-disable-next-line no-await-in-loop -- one replay at a time
+			await replay();
+			// oxlint-disable-next-line no-await-in-loop -- one replay at a time
+			const again = await replay();
+
+			assert.equal(leftOut().length, 1);
+			assert.equal(again.skipped, 0);
+			assert.equal(again.leftOut, 0);
+		}
+	});
+
+	test('is left out with another reason when it is scheduled for a time that has not come, in each run until then', async () => {
+		const { replay, history, leftOut } = setUp([
+			page([
+				{ id: 'v1', time: JANUARY, html: '<p>Første</p>', unpublishedTime: FEBRUARY },
+				{ id: 'v2', time: MARCH, publishFrom: '2999-01-01T00:00:00Z', html: '<p>Kommer</p>' },
+			]),
+		]);
+
+		const report = await replay();
+
+		assert.deepEqual(
+			history(KEY).map(({ capturedAt, status }) => `${status} ${capturedAt}`),
+			[`page ${JANUARY}`, `gone ${FEBRUARY}`]
+		);
+		const line = {
+			key: KEY,
+			path: '/dagpenger',
+			what: 'version',
+			reason: 'not-public-yet',
+			version: 'v2',
+			asOf: '2999-01-01T00:00:00.000Z',
+		};
+		assert.deepEqual(leftOut(), [line]);
+		assert.equal(report.skipped, 1);
+
+		// The archive has nothing from that time or later, so the next run stores the line again
+		await replay();
+		assert.deepEqual(leftOut(), [line, line]);
+	});
+});
+
 describe('shared content', () => {
 	test('also stores a snapshot for the time a fragment on the page was changed: 1 January, 1 February and 1 March', async () => {
 		const { replay, sink, history } = setUp([pageWithContactBox, contactBox]);
@@ -575,6 +956,79 @@ describe('shared content', () => {
 			{ capturedAt: JANUARY, status: 'page', html: '<main><h1>Dagpenger</h1><p>Satsen er 600 kroner</p></main>' },
 			{ capturedAt: MARCH, status: 'page', html: '<main><h1>Dagpenger</h1><p>Satsen er 650 kroner</p></main>' },
 		]);
+	});
+});
+
+describe('shared content that was published later than it was saved', () => {
+	test('changes the page at the time the fragment was published, and not at the time it was saved', async () => {
+		const { replay, history } = setUp([
+			pageWithFragment(),
+			{
+				id: FRAGMENT,
+				type: 'portal:fragment',
+				versions: [
+					{ id: 'f1', time: '2025-12-01T00:00:00Z', html: '<p>Ring 55 55 33 33</p>' },
+					// Saved on 1 February, and published on 10 February
+					{ id: 'f2', time: FEBRUARY, committedTime: '2026-02-10T00:00:00Z', html: '<p>Ring 55 55 33 34</p>' },
+				],
+			},
+		]);
+
+		await replay();
+
+		assert.deepEqual(history(KEY), [
+			{ capturedAt: JANUARY, status: 'page', html: '<main><h1>Dagpenger</h1><p>Ring 55 55 33 33</p></main>' },
+			{
+				capturedAt: '2026-02-10T00:00:00.000Z',
+				status: 'page',
+				html: '<main><h1>Dagpenger</h1><p>Ring 55 55 33 34</p></main>',
+			},
+		]);
+	});
+
+	test('changes the page at the time the fragment was scheduled for', async () => {
+		const { replay, history } = setUp([
+			pageWithFragment(),
+			{
+				id: FRAGMENT,
+				type: 'portal:fragment',
+				versions: [
+					{ id: 'f1', time: '2025-12-01T00:00:00Z', html: '<p>Ring 55 55 33 33</p>' },
+					// Scheduled on 1 February, for 1 March
+					{ id: 'f2', time: FEBRUARY, publishFrom: MARCH, html: '<p>Ring 55 55 33 34</p>' },
+				],
+			},
+		]);
+
+		await replay();
+
+		assert.deepEqual(
+			history(KEY).map(({ capturedAt }) => capturedAt),
+			[JANUARY, MARCH]
+		);
+	});
+
+	test('does not change the page when the version of the fragment was never public', async () => {
+		const { replay, history } = setUp([
+			pageWithFragment(),
+			{
+				id: FRAGMENT,
+				type: 'portal:fragment',
+				versions: [
+					{ id: 'f1', time: '2025-12-01T00:00:00Z', html: '<p>Ring 55 55 33 33</p>' },
+					// Scheduled on 1 February for 1 April, and unpublished on 1 March
+					{ id: 'f2', time: FEBRUARY, publishFrom: APRIL, unpublishedTime: MARCH, html: '<p>Ring 55 55 33 34</p>' },
+				],
+			},
+		]);
+
+		const report = await replay();
+
+		assert.deepEqual(
+			history(KEY).map(({ capturedAt }) => capturedAt),
+			[JANUARY]
+		);
+		assert.equal(report.renders, 1);
 	});
 });
 
@@ -751,6 +1205,65 @@ describe('the files that a page links to', () => {
 		assert.equal(sink.files.size, 0);
 		assert.equal(report.filesMissing, 0);
 		assert.equal(xp.requestsTo('attachment').length, 0);
+	});
+});
+
+describe('a file whose version was published later than it was saved', () => {
+	test('is fetched as the version that was saved last at the time of the render, which XP writes the link from', async () => {
+		const { replay, sink, xp } = setUp([
+			pageWithLink(),
+			file([
+				{ id: 'm1', time: JANUARY, bytes: 'PDF fra januar' },
+				// Saved on 1 February, and published on 1 April
+				{ id: 'm2', time: FEBRUARY, committedTime: APRIL, bytes: 'PDF fra februar' },
+			]),
+		]);
+
+		const report = await replay({ followSharedContent: false });
+
+		assert.deepEqual(
+			xp.requestsTo('attachment').map(({ params }) => params.versionId),
+			['m2']
+		);
+		assert.deepEqual(
+			[...sink.files.values()].map(({ bytes }) => Buffer.from(bytes).toString()),
+			['PDF fra februar']
+		);
+		assert.equal(report.filesStored, 1);
+		assert.equal(report.filesMissing, 0);
+	});
+
+	test('is not stored as a version that was never public', async () => {
+		const { replay, sink, leftOut } = setUp([
+			pageWithLink(),
+			file([
+				{ id: 'm1', time: JANUARY, bytes: 'PDF fra januar' },
+				// Scheduled on 1 February for 1 May, and unpublished on 1 April. XP writes the link from this version.
+				{
+					id: 'm2',
+					time: FEBRUARY,
+					publishFrom: '2026-05-01T00:00:00Z',
+					unpublishedTime: APRIL,
+					bytes: 'PDF som aldri ble publisert',
+				},
+			]),
+		]);
+
+		const report = await replay({ followSharedContent: false });
+
+		assert.equal(sink.files.size, 0);
+		assert.equal(report.filesStored, 0);
+		assert.equal(report.filesMissing, 1);
+		assert.deepEqual(
+			leftOut().map(({ what, reason, detail }) => ({ what, reason, detail })),
+			[
+				{
+					what: 'file',
+					reason: 'not-stored',
+					detail: `The link has the fingerprint ${sha1('PDF som aldri ble publisert')}, and the version of the file from ${JANUARY} has ${sha1('PDF fra januar')}`,
+				},
+			]
+		);
 	});
 });
 
@@ -1011,5 +1524,615 @@ describe('a version that XP or the frontend fails for', () => {
 		);
 		assert.equal(report.skipped, 1);
 		assert.equal(report.failed, 0);
+	});
+});
+
+// A page with a version from 1 January that links to a file, and one from 1 March that links to the same file with
+// other text around the link. The file is replaced on 1 April, and XP writes every link with the fingerprint that the
+// file has today, so neither version of the page gets the file that its link names.
+const pageWithAReplacedFile = () => [
+	page([
+		{ id: 'v1', time: JANUARY, html: `<p><a href="{file:${FILE}}">Tall</a></p>` },
+		{ id: 'v2', time: MARCH, html: `<p><a href="{file:${FILE}}">Tall for mars</a></p>` },
+	]),
+	file([
+		{ id: 'm1', time: '2025-12-01T00:00:00Z', bytes: 'PDF fra desember' },
+		{ id: 'm2', time: APRIL, bytes: 'PDF fra april' },
+	]),
+];
+
+// A page with one version, which links to a file that has one version
+const pageWithAFile = () => [
+	page([{ id: 'v1', time: JANUARY, html: `<p><a href="{file:${FILE}}">Tall</a></p>` }]),
+	file([{ id: 'm1', time: '2025-12-01T00:00:00Z', bytes: 'PDF fra desember' }]),
+];
+
+// The tests that make the audit slow check that the replay waited for every line: a line is stored before the replay
+// goes on to what comes after it.
+describe('the audit of what is left out of a page', () => {
+	test('has no line for a page that nothing was left out of', async () => {
+		const { replay, leftOut } = setUp([pageWithContactBox, contactBox]);
+
+		const report = await replay();
+
+		assert.deepEqual(leftOut(), []);
+		assert.equal(report.leftOut, 0);
+	});
+
+	test('has a line for a version that is not a page, with the page, its path, the version and the time of the version', async () => {
+		const { replay, leftOut, slowAudit, history } = setUp([
+			page([
+				{ id: 'v1', time: JANUARY, html: '<p>Lenke</p>', notAPage: true },
+				{ id: 'v2', time: FEBRUARY, html: '<p>Side</p>' },
+			]),
+		]);
+		const notWaitedFor = slowAudit();
+
+		const report = await replay();
+
+		assert.deepEqual(leftOut(), [
+			{ key: KEY, path: '/dagpenger', what: 'version', reason: 'not-a-page', version: 'v1', asOf: JANUARY },
+		]);
+		assert.equal(report.leftOut, 1);
+		assert.deepEqual(notWaitedFor, []);
+		assert.equal(history(KEY).length, 1);
+	});
+
+	test('has the same line for a version without a public path, and for a version without render props', async () => {
+		const { replay, leftOut } = setUp([
+			page([
+				{ id: 'v1', time: JANUARY, html: '<p>Lenke</p>', publicPath: null },
+				{ id: 'v2', time: FEBRUARY, html: '<p>Side</p>', withoutRenderProps: true },
+			]),
+		]);
+
+		const report = await replay();
+
+		assert.deepEqual(
+			leftOut().map(({ what, reason, version, asOf }) => ({ what, reason, version, asOf })),
+			[
+				{ what: 'version', reason: 'not-a-page', version: 'v1', asOf: JANUARY },
+				{ what: 'version', reason: 'not-a-page', version: 'v2', asOf: FEBRUARY },
+			]
+		);
+		assert.equal(report.leftOut, 2);
+		assert.equal(report.skipped, 2);
+	});
+
+	test('has a line for a version that XP lists and returns nothing for', async () => {
+		const { replay, leftOut, slowAudit, xp, history } = setUp([threeVersions()]);
+		const notWaitedFor = slowAudit();
+		xp.fail('versionId=v2', 404);
+
+		const report = await replay();
+
+		assert.deepEqual(leftOut(), [
+			{ key: KEY, path: '/dagpenger', what: 'version', reason: 'no-content', version: 'v2', asOf: FEBRUARY },
+		]);
+		assert.equal(report.leftOut, 1);
+		assert.equal(report.skipped, 1);
+		assert.deepEqual(notWaitedFor, []);
+		assert.equal(history(KEY).length, 2);
+	});
+
+	test('has a line for a page that XP lists and has no content for', async () => {
+		const { replay, leftOut, slowAudit, xp, pageLines } = setUp([
+			page([{ id: 'v1', time: JANUARY, html: '<p>Tekst</p>' }]),
+		]);
+		const notWaitedFor = slowAudit();
+		xp.fail(`content?id=${PAGE}`, 404);
+
+		const report = await replay();
+
+		assert.deepEqual(leftOut(), [{ key: KEY, path: '/dagpenger', what: 'page', reason: 'no-content' }]);
+		assert.equal(report.leftOut, 1);
+		// The line of the page has the count, so the replay waited for the line
+		assert.equal(pageLines()[0]?.leftOut, 1);
+		assert.deepEqual(notWaitedFor, []);
+	});
+
+	test('has a line for a version that XP fails for, with what XP answered, with skipFailedRenders', async () => {
+		const { replay, leftOut, slowAudit, xp, history } = setUp([threeVersions()]);
+		const notWaitedFor = slowAudit();
+		xp.fail('versionId=v2', 500);
+
+		const report = await replay({ skipFailedRenders: true });
+
+		assert.deepEqual(leftOut(), [
+			{
+				key: KEY,
+				path: '/dagpenger',
+				what: 'version',
+				reason: 'not-read',
+				version: 'v2',
+				asOf: FEBRUARY,
+				detail: `XP's content service answered 500 for ${PAGE}:no:v2: Fake failure`,
+			},
+		]);
+		assert.equal(report.leftOut, 1);
+		assert.deepEqual(notWaitedFor, []);
+		assert.equal(history(KEY).length, 2);
+	});
+
+	test('has no line for a version that XP fails for without skipFailedRenders: the replay of the page stops there', async () => {
+		const { replay, leftOut, xp } = setUp([threeVersions()]);
+		xp.fail('versionId=v2', 500);
+
+		const report = await replay();
+
+		assert.deepEqual(leftOut(), []);
+		assert.equal(report.leftOut, 0);
+		assert.equal(report.failed, 1);
+	});
+
+	test('has a line for a render that the frontend fails for, at the time of the version, with skipFailedRenders', async () => {
+		const { replay, leftOut, slowAudit, xp, history } = setUp([threeVersions()]);
+		const notWaitedFor = slowAudit();
+		xp.fail('/render-from-props', 500, 1);
+
+		const report = await replay({ skipFailedRenders: true });
+
+		assert.deepEqual(leftOut(), [
+			{
+				key: KEY,
+				path: '/dagpenger',
+				what: 'render',
+				reason: 'not-rendered',
+				version: 'v1',
+				asOf: JANUARY,
+				detail: `The frontend answered 500 when rendering ${PAGE}: Fake failure`,
+			},
+		]);
+		assert.equal(report.leftOut, 1);
+		assert.deepEqual(notWaitedFor, []);
+		assert.deepEqual(
+			history(KEY).map(({ capturedAt }) => capturedAt),
+			[FEBRUARY, MARCH]
+		);
+	});
+
+	test('has a line for a render that XP fails for, at the time shared content changed, with skipFailedRenders', async () => {
+		const { replay, leftOut, xp } = setUp([pageWithContactBox, contactBox]);
+		// XP answers 500 for the page as it was when the fragment was changed
+		xp.fail('time=2026-02-01', 500);
+
+		const report = await replay({ skipFailedRenders: true });
+
+		assert.deepEqual(leftOut(), [
+			{
+				key: KEY,
+				path: '/dagpenger',
+				what: 'render',
+				reason: 'not-rendered',
+				version: 'v1',
+				asOf: FEBRUARY,
+				detail: `XP's content service answered 500 for ${PAGE}:no:v1: Fake failure`,
+			},
+		]);
+		assert.equal(report.leftOut, 1);
+		assert.equal(report.skipped, 1);
+	});
+
+	test('has a line for a render that XP returns nothing for, at the time shared content changed', async () => {
+		const { replay, leftOut, slowAudit, xp, history } = setUp([pageWithContactBox, contactBox]);
+		const notWaitedFor = slowAudit();
+		xp.fail('time=2026-02-01', 404);
+
+		const report = await replay();
+
+		assert.deepEqual(leftOut(), [
+			{ key: KEY, path: '/dagpenger', what: 'render', reason: 'no-content', version: 'v1', asOf: FEBRUARY },
+		]);
+		assert.equal(report.leftOut, 1);
+		assert.deepEqual(notWaitedFor, []);
+		assert.equal(history(KEY).length, 2);
+	});
+
+	test('has a line for a render of a version that is a page at its own time, and not at the time shared content changed', async () => {
+		const { client, sink, audit, leftOut, history } = setUp([pageWithContactBox, contactBox]);
+		const replayPage = createPageReplayer({
+			// As of 1 February, XP has no render props for the version
+			xp: {
+				...client,
+				content: async (id, locale, version) => {
+					const content = await client.content(id, locale, version);
+					if (!content || version?.time !== FEBRUARY) return content;
+					const { renderProps: _, ...withoutRenderProps } = content;
+					return withoutRenderProps;
+				},
+			},
+			sink,
+			publicOrigin: PUBLIC_ORIGIN,
+			renderTimesOf: async ({ time }) => (time === JANUARY ? [JANUARY, FEBRUARY] : [time]),
+			fetchFileAsOf: () => async () => {
+				throw new Error('The page links to no file');
+			},
+			audit,
+		});
+
+		const outcome = await replayPage({ id: PAGE, locale: 'no' });
+
+		// The page was given without its path, so the line has none
+		assert.deepEqual(leftOut(), [{ key: KEY, what: 'render', reason: 'not-a-page', version: 'v1', asOf: FEBRUARY }]);
+		assert.equal(outcome.leftOut, 1);
+		assert.equal(outcome.skipped, 1);
+		assert.equal(history(KEY).length, 2);
+	});
+
+	test('has one line for shared content whose versions XP can not list, although two versions of the page use it, with skipFailedRenders', async () => {
+		const { replay, leftOut, slowAudit, xp } = setUp([pageWithContactBox, contactBox]);
+		const notWaitedFor = slowAudit();
+		xp.fail(`id=${FRAGMENT}`, 500);
+
+		const report = await replay({ skipFailedRenders: true });
+
+		assert.deepEqual(leftOut(), [
+			{
+				key: KEY,
+				path: '/dagpenger',
+				what: 'shared-content',
+				reason: 'not-read',
+				// The first version of the page that uses it
+				version: 'v1',
+				content: `${FRAGMENT}:no`,
+				detail: `XP's content service answered 500 for ${FRAGMENT}:no: Fake failure`,
+			},
+		]);
+		assert.equal(report.leftOut, 1);
+		// Not a version or a render: the versions of the page were rendered at their own times
+		assert.equal(report.skipped, 0);
+		assert.deepEqual(notWaitedFor, []);
+	});
+
+	test('has a line for each page that uses shared content that XP fails for, although XP is asked for it once', async () => {
+		const { replay, leftOut, xp } = setUp([
+			pageWithContactBox,
+			page([{ id: 'w1', time: JANUARY, html: `<h1>AAP</h1>{${FRAGMENT}}` }], { id: OTHER_PAGE, publicPath: '/aap' }),
+			contactBox,
+		]);
+		xp.fail(`id=${FRAGMENT}`, 500);
+
+		await replay({ skipFailedRenders: true });
+
+		assert.deepEqual(
+			leftOut().map(({ key, version, content }) => ({ key, version, content })),
+			[
+				{ key: KEY, version: 'v1', content: `${FRAGMENT}:no` },
+				{ key: `${OTHER_PAGE}:no`, version: 'w1', content: `${FRAGMENT}:no` },
+			]
+		);
+		assert.equal(xp.requestsTo('content').filter(({ params }) => params.id === FRAGMENT).length, 1);
+	});
+
+	test('has a line with the version of shared content that XP can not return, with skipFailedRenders', async () => {
+		const { replay, leftOut, xp, history } = setUp([pageWithContactBox, contactBox]);
+		// The version of the fragment from December was the published one when the page got its version from January
+		xp.fail('versionId=f1', 500);
+
+		const report = await replay({ skipFailedRenders: true });
+
+		assert.deepEqual(leftOut(), [
+			{
+				key: KEY,
+				path: '/dagpenger',
+				what: 'shared-content',
+				reason: 'not-read',
+				version: 'v1',
+				content: `${FRAGMENT}:no`,
+				contentVersion: 'f1',
+				detail: `XP's content service answered 500 for ${FRAGMENT}:no:f1: Fake failure`,
+			},
+		]);
+		assert.equal(report.leftOut, 1);
+		// The change to the fragment itself is still followed
+		assert.equal(history(KEY).length, 3);
+	});
+
+	test('has a line for each version of shared content that XP can not return', async () => {
+		const { replay, leftOut, xp } = setUp([
+			page([{ id: 'v1', time: '2025-11-15T00:00:00Z', html: `<h1>Dagpenger</h1>{${FRAGMENT}}` }]),
+			// Each of the two first versions was the published one for a time after the version of the page
+			{
+				...contactBox,
+				versions: [{ id: 'f0', time: '2025-11-01T00:00:00Z', html: '<p>Ring oss</p>' }, ...contactBox.versions],
+			},
+		]);
+		xp.fail('versionId=f0', 500);
+		xp.fail('versionId=f1', 500);
+
+		const report = await replay({ skipFailedRenders: true });
+
+		assert.deepEqual(
+			leftOut().map(({ reason, content, contentVersion }) => ({ reason, content, contentVersion })),
+			[
+				{ reason: 'not-read', content: `${FRAGMENT}:no`, contentVersion: 'f0' },
+				{ reason: 'not-read', content: `${FRAGMENT}:no`, contentVersion: 'f1' },
+			]
+		);
+		assert.equal(report.leftOut, 2);
+	});
+
+	test('has a line for shared content that the page uses through other shared content: a global value in a fragment', async () => {
+		const { replay, leftOut, xp } = setUp([
+			page([{ id: 'v1', time: JANUARY, html: `<h1>Dagpenger</h1>{${FRAGMENT}}` }]),
+			{
+				id: FRAGMENT,
+				type: 'portal:fragment',
+				versions: [{ id: 'f1', time: '2025-12-01T00:00:00Z', html: `<p>Satsen er {${GLOBAL_VALUE}} kroner</p>` }],
+			},
+			{
+				id: GLOBAL_VALUE,
+				type: 'no.nav.navno:global-value-set',
+				versions: [
+					{ id: 'g1', time: '2025-11-01T00:00:00Z', html: '600' },
+					{ id: 'g2', time: MARCH, html: '650' },
+				],
+			},
+		]);
+		// Only the request for the versions of the global value: the page as of a time has no `id=` with this id
+		xp.fail(`content?id=${GLOBAL_VALUE}`, 500);
+
+		const report = await replay({ skipFailedRenders: true });
+
+		assert.deepEqual(leftOut(), [
+			{
+				key: KEY,
+				path: '/dagpenger',
+				what: 'shared-content',
+				reason: 'not-read',
+				version: 'v1',
+				content: `${GLOBAL_VALUE}:no`,
+				detail: `XP's content service answered 500 for ${GLOBAL_VALUE}:no: Fake failure`,
+			},
+		]);
+		assert.equal(report.leftOut, 1);
+		// The change to the global value in March was not found
+		assert.equal(report.stored, 1);
+	});
+
+	test('has a line for each version whose times to render at could not be found, with skipFailedRenders', async () => {
+		const { client, sink, audit, leftOut, slowAudit, history } = setUp([pageWithContactBox, contactBox]);
+		const notWaitedFor = slowAudit();
+		const replayPage = createPageReplayer({
+			xp: client,
+			sink,
+			publicOrigin: PUBLIC_ORIGIN,
+			renderTimesOf: async () => {
+				throw new Error('Fant ikke tidene');
+			},
+			fetchFileAsOf: () => async () => {
+				throw new Error('The page links to no file');
+			},
+			skipFailedRenders: true,
+			audit,
+		});
+
+		const outcome = await replayPage({ id: PAGE, locale: 'no', publicPath: '/dagpenger' });
+
+		assert.deepEqual(
+			leftOut(),
+			['v1', 'v2'].map((version) => ({
+				key: KEY,
+				path: '/dagpenger',
+				what: 'shared-content',
+				reason: 'not-followed',
+				version,
+				detail: 'Fant ikke tidene',
+			}))
+		);
+		assert.equal(outcome.leftOut, 2);
+		assert.deepEqual(notWaitedFor, []);
+		assert.equal(history(KEY).length, 2);
+	});
+
+	test('has a line for a file that was not stored, with its URL, the render it was first met in, and the reason', async () => {
+		const { replay, leftOut, slowAudit, sink } = setUp(
+			[
+				page([{ id: 'v1', time: JANUARY, html: `<p><a href="{file:${FILE}}">Tall</a></p>` }]),
+				file([
+					{ id: 'm1', time: '2025-12-01T00:00:00Z', bytes: 'PDF fra desember' },
+					{ id: 'm2', time: FEBRUARY, bytes: 'PDF fra februar' },
+				]),
+			],
+			{ linkFingerprints: 'latest' }
+		);
+		const notWaitedFor = slowAudit();
+
+		const report = await replay();
+
+		assert.deepEqual(leftOut(), [
+			{
+				key: KEY,
+				path: '/dagpenger',
+				what: 'file',
+				reason: 'not-stored',
+				version: 'v1',
+				asOf: JANUARY,
+				url: linkTo(FILE, 'PDF fra februar', 'tall.pdf'),
+				detail: `The link has the fingerprint ${sha1('PDF fra februar')}, and the version of the file from 2025-12-01T00:00:00.000Z has ${sha1('PDF fra desember')}`,
+			},
+		]);
+		assert.equal(report.leftOut, 1);
+		assert.equal(report.filesMissing, 1);
+		// The snapshot was stored after the line
+		assert.deepEqual(notWaitedFor, []);
+		assert.equal(sink.snapshots.length, 1);
+	});
+
+	test('has one line for a file that two versions of the page link to, and counts the file as missing twice', async () => {
+		const { replay, leftOut } = setUp(pageWithAReplacedFile(), { linkFingerprints: 'latest' });
+
+		const report = await replay();
+
+		assert.deepEqual(
+			leftOut().map(({ what, version, asOf, url }) => ({ what, version, asOf, url })),
+			[{ what: 'file', version: 'v1', asOf: JANUARY, url: linkTo(FILE, 'PDF fra april', 'tall.pdf') }]
+		);
+		assert.equal(report.leftOut, 1);
+		assert.equal(report.filesMissing, 2);
+		assert.equal(report.stored, 2);
+	});
+
+	test('has a line for a file that the sink could not store, and for a file that the sink could not be asked for', async () => {
+		const url = linkTo(FILE, 'PDF fra desember', 'tall.pdf');
+
+		const notStored = setUp(pageWithAFile());
+		notStored.sink.putFile = async () => {
+			throw new Error('The bucket answered 503');
+		};
+		const reportOfNotStored = await notStored.replay();
+		assert.deepEqual(
+			notStored.leftOut().map(({ reason, url: fileUrl, detail }) => ({ reason, url: fileUrl, detail })),
+			[{ reason: 'not-stored', url, detail: 'The bucket answered 503' }]
+		);
+		assert.equal(reportOfNotStored.filesMissing, 1);
+		assert.equal(reportOfNotStored.filesStored, 0);
+
+		const notAskedFor = setUp(pageWithAFile());
+		notAskedFor.sink.getFile = async () => {
+			throw new Error('OpenSearch answered 503 for GET /ingestion-files-v1/_doc/x');
+		};
+		const reportOfNotAskedFor = await notAskedFor.replay();
+		assert.deepEqual(
+			notAskedFor.leftOut().map(({ reason, url: fileUrl, detail }) => ({ reason, url: fileUrl, detail })),
+			// The URL of the file, and not the id that the sink was asked for
+			[{ reason: 'not-stored', url, detail: 'OpenSearch answered 503 for GET /ingestion-files-v1/_doc/x' }]
+		);
+		assert.equal(reportOfNotAskedFor.filesMissing, 1);
+		// The file was not fetched and stored without knowing whether the archive has it
+		assert.equal(notAskedFor.sink.files.size, 0);
+		assert.equal(notAskedFor.xp.requestsTo('attachment').length, 0);
+	});
+
+	test('has no line for a file that was stored, and none for a file that the archive already has', async () => {
+		const { replay, leftOut } = setUp([
+			page([
+				{ id: 'v1', time: JANUARY, html: `<p><a href="{file:${FILE}}">Tall</a></p>` },
+				{ id: 'v2', time: FEBRUARY, html: `<p><a href="{file:${FILE}}">Tall</a> for i år</p>` },
+			]),
+			file([{ id: 'm1', time: '2025-12-01T00:00:00Z', bytes: 'PDF fra desember' }]),
+		]);
+
+		const report = await replay();
+
+		assert.deepEqual(leftOut(), []);
+		assert.equal(report.filesStored, 1);
+	});
+
+	test('has the line for a version that was left out in the run that left it out only: a later run does not ask XP for it', async () => {
+		const { replay, audit, leftOut, pageLines, xp } = setUp([threeVersions()]);
+		xp.fail('versionId=v2', 500);
+		const first = await replay({ skipFailedRenders: true });
+		assert.equal(first.leftOut, 1);
+		audit.lines.length = 0;
+		xp.requests.length = 0;
+
+		const second = await replay({ skipFailedRenders: true });
+
+		// The archive has a snapshot from after the version, so the version is not gone through again
+		assert.deepEqual(leftOut(), []);
+		assert.equal(second.leftOut, 0);
+		assert.equal(pageLines()[0]?.outcome, 'replayed');
+		assert.equal(pageLines()[0]?.leftOut, 0);
+		assert.deepEqual(
+			xp.requestsTo('content').filter(({ params }) => params.versionId === 'v2'),
+			[]
+		);
+	});
+
+	test('has a line in each run for what is left out of the version that is published now', async () => {
+		const { replay, leftOut } = setUp([
+			page([
+				{ id: 'v1', time: JANUARY, html: '<p>Side</p>' },
+				{ id: 'v2', time: FEBRUARY, html: '<p>Lenke</p>', notAPage: true },
+			]),
+		]);
+
+		await replay();
+		await replay();
+
+		assert.deepEqual(
+			leftOut().map(({ reason, version }) => ({ reason, version })),
+			[
+				{ reason: 'not-a-page', version: 'v2' },
+				{ reason: 'not-a-page', version: 'v2' },
+			]
+		);
+	});
+
+	test('stops the replay of the page when a line can not be stored, so that nothing is left out without a line', async () => {
+		const { replay, audit, history, lines } = setUp([
+			page([
+				{ id: 'v1', time: JANUARY, html: '<p>Lenke</p>', notAPage: true },
+				{ id: 'v2', time: FEBRUARY, html: '<p>Side</p>' },
+			]),
+		]);
+		const { record } = audit;
+		audit.record = async (line) => {
+			if (line.kind === 'left-out') throw new Error('No space left on device');
+			await record(line);
+		};
+
+		const report = await replay();
+
+		// The version from February was not replayed
+		assert.deepEqual(history(KEY), []);
+		assert.equal(report.failed, 1);
+		assert.equal(report.replayed, 0);
+		// Nothing was counted as left out, because no line was stored for it
+		assert.equal(report.leftOut, 0);
+		assert.equal(report.skipped, 0);
+		assert.deepEqual(lines.find(({ level }) => level === 'error')?.details, [
+			{ key: KEY, reason: 'No space left on device' },
+		]);
+	});
+
+	test('stops the replay of the page when the line for a failed render can not be stored, also with skipFailedRenders', async () => {
+		const { replay, audit, xp, history, lines } = setUp([threeVersions()]);
+		xp.fail('versionId=v2', 500);
+		const { record } = audit;
+		audit.record = async (line) => {
+			if (line.kind === 'left-out') throw new Error('No space left on device');
+			await record(line);
+		};
+
+		const report = await replay({ skipFailedRenders: true });
+
+		assert.deepEqual(
+			history(KEY).map(({ capturedAt }) => capturedAt),
+			[JANUARY]
+		);
+		assert.equal(report.failed, 1);
+		assert.equal(report.skipped, 0);
+		// No warning says that the version was left out
+		assert.deepEqual(
+			lines.filter(({ level }) => level === 'warn'),
+			[]
+		);
+	});
+
+	test('stores no line when no audit is given', async () => {
+		const { client, sink, history } = setUp([
+			page([
+				{ id: 'v1', time: JANUARY, html: '<p>Lenke</p>', notAPage: true },
+				{ id: 'v2', time: FEBRUARY, html: '<p>Side</p>' },
+			]),
+		]);
+		const replayPage = createPageReplayer({
+			xp: client,
+			sink,
+			publicOrigin: PUBLIC_ORIGIN,
+			renderTimesOf: async ({ time }) => [time],
+			fetchFileAsOf: () => async () => {
+				throw new Error('The page links to no file');
+			},
+		});
+
+		const outcome = await replayPage({ id: PAGE, locale: 'no' });
+
+		// What was left out is still counted
+		assert.equal(outcome.leftOut, 1);
+		assert.equal(outcome.error, undefined);
+		assert.equal(history(KEY).length, 1);
 	});
 });

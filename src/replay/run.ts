@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { logger } from '@navikt/navno-logger';
 import { createBucket, createDirectorySink, createOpenSearchSink, type DirectorySink, type Sink } from '../ingest.ts';
+import { openAudit } from './audit.ts';
 import { parseReplayConfig, type ReplayStorage } from './config.ts';
 import { openProgress } from './progress.ts';
 import { runReplay } from './replay.ts';
@@ -43,18 +44,22 @@ try {
 	} = parseReplayConfig(process.env);
 	const progressFile = givenProgressFile ?? defaultProgressFile(storage);
 	const sink = await createSink(storage);
+	// The audit is stored next to the snapshots. In a pod on Nais no file is kept when the pod is replaced, so the
+	// audit of a run there is in OpenSearch, and not next to the progress file.
+	const { audit, storedIn: auditStoredIn } = await openAudit(storage);
 
 	const report = await runReplay({
 		...options,
 		xp: createXpClient({ origin: xpOrigin, renderUrl, secret }),
 		sink,
 		progress: await openProgress(progressFile),
+		audit,
 		logger,
 	});
 
 	// The directory sink has no viewer. Its index page lists the pages, with a link to the latest snapshot of each.
 	const index = 'writeIndex' in sink ? await sink.writeIndex() : undefined;
-	logger.info('Replay ended', { ...report, progressFile, ...(index ? { index } : {}) });
+	logger.info('Replay ended', { ...report, progressFile, audit: auditStoredIn, ...(index ? { index } : {}) });
 	if (report.failed > 0 || report.stopped !== undefined) process.exitCode = 1;
 } catch (e) {
 	logger.error('Replay failed', e);

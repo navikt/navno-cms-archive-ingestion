@@ -134,11 +134,19 @@ describe('fetching content', () => {
 					// The id and the layer that XP gave the version, which are the ones to ask for it with
 					contentId: 'gammel-id',
 					locale: 'en',
-					time: '2024-03-01T12:00:00.000Z',
+					publishedAt: '2024-03-01T12:00:00.000Z',
+					savedAt: '2024-03-01T12:00:00.000Z',
 					unpublishedAt: '2024-06-01T08:30:00.500Z',
 				},
-				{ id: 'v2', contentId: PAGE, locale: 'no', time: '2026-11-03T15:07:37.045Z' },
+				{
+					id: 'v2',
+					contentId: PAGE,
+					locale: 'no',
+					publishedAt: '2026-11-03T15:07:37.045Z',
+					savedAt: '2026-11-03T15:07:37.045Z',
+				},
 			],
+			notPublic: [],
 			publicPath: '/aap',
 		});
 	});
@@ -166,7 +174,7 @@ describe('fetching content', () => {
 			}),
 		});
 
-		assert.deepEqual(await client.content(FRAGMENT, 'no'), { raw: { _id: FRAGMENT }, versions: [] });
+		assert.deepEqual(await client.content(FRAGMENT, 'no'), { raw: { _id: FRAGMENT }, versions: [], notPublic: [] });
 	});
 
 	test('uses the id and the locale that were asked for, for a version that XP gives neither', async () => {
@@ -178,7 +186,13 @@ describe('fetching content', () => {
 		});
 
 		assert.deepEqual((await client.content(PAGE, 'nn'))?.versions, [
-			{ id: 'v1', contentId: PAGE, locale: 'nn', time: '2026-01-01T00:00:00.000Z' },
+			{
+				id: 'v1',
+				contentId: PAGE,
+				locale: 'nn',
+				publishedAt: '2026-01-01T00:00:00.000Z',
+				savedAt: '2026-01-01T00:00:00.000Z',
+			},
 		]);
 	});
 
@@ -228,6 +242,253 @@ describe('fetching content', () => {
 		await assert.rejects(client.content(FRAGMENT, 'no'), {
 			message: `XP sent a time that can't be read for ${FRAGMENT}:no: i går`,
 		});
+	});
+});
+
+// The week of Monday 1 June 2026
+const MONDAY = '2026-06-01T14:00:00Z';
+const TUESDAY = '2026-06-02T09:00:00Z';
+const WEDNESDAY = '2026-06-03T09:00:00Z';
+const FRIDAY = '2026-06-05T08:00:00Z';
+const SATURDAY = '2026-06-06T10:00:00Z';
+
+// What the client makes of a list of versions as XP sends them: the versions that have been the published one, each
+// as its id and the time it became that, and the others, each as its id and the reason.
+const dated = async (listed: Record<string, string | null>[], now?: () => Date) => {
+	const web = fakeFetch({ [`${SERVICES}/content?id=${PAGE}&locale=no`]: json({ contentRaw: {}, versions: listed }) });
+	const client = createXpClient({
+		origin: XP,
+		renderUrl: RENDER,
+		secret: SECRET,
+		fetch: web.fetch,
+		retries: 0,
+		...(now ? { now } : {}),
+	});
+	const answer = await client.content(PAGE, 'no');
+	return {
+		published: answer?.versions.map(({ id, publishedAt }) => `${id} ${publishedAt}`),
+		notPublic: answer?.notPublic.map(({ id, reason }) => `${id} ${reason}`),
+	};
+};
+
+describe('the time a version became the published one', () => {
+	test('is the time of its commit, for a version that was published later than it was saved', async () => {
+		const { client } = clientFor({
+			[`${SERVICES}/content?id=${PAGE}&locale=no`]: json({
+				contentRaw: {},
+				versions: [
+					{ versionId: 'v2', timestamp: MONDAY, committedTime: '2026-06-02T09:00:00.123456789Z' },
+					{ versionId: 'v1', timestamp: '2026-01-01T00:00:00Z', committedTime: '2026-01-01T00:00:01Z' },
+				],
+			}),
+		});
+
+		assert.deepEqual((await client.content(PAGE, 'no'))?.versions, [
+			{
+				id: 'v1',
+				contentId: PAGE,
+				locale: 'no',
+				publishedAt: '2026-01-01T00:00:01.000Z',
+				savedAt: '2026-01-01T00:00:00.000Z',
+			},
+			{
+				id: 'v2',
+				contentId: PAGE,
+				locale: 'no',
+				publishedAt: '2026-06-02T09:00:00.123Z',
+				savedAt: '2026-06-01T14:00:00.000Z',
+			},
+		]);
+	});
+
+	test('is its publish.from, for a version that was scheduled for a later time than it was committed', async () => {
+		assert.deepEqual(
+			await dated([
+				{ versionId: 'v1', timestamp: MONDAY, committedTime: '2026-06-01T14:00:01Z', publishFromTime: FRIDAY },
+			]),
+			{ published: ['v1 2026-06-05T08:00:00.000Z'], notPublic: [] }
+		);
+	});
+
+	test('is the time of its commit when its publish.from is earlier, as it is for an edit of content that is online', async () => {
+		assert.deepEqual(
+			await dated([
+				{ versionId: 'v1', timestamp: MONDAY, committedTime: TUESDAY, publishFromTime: '2026-01-01T00:00:00Z' },
+			]),
+			{ published: ['v1 2026-06-02T09:00:00.000Z'], notPublic: [] }
+		);
+	});
+
+	test('is the time it was saved when XP sends no commit, or null for it and for publish.from', async () => {
+		assert.deepEqual(
+			await dated([
+				{ versionId: 'v2', timestamp: TUESDAY, committedTime: null, publishFromTime: null },
+				{ versionId: 'v1', timestamp: MONDAY, publishFromTime: '2026-01-01T00:00:00Z' },
+			]),
+			{ published: ['v1 2026-06-01T14:00:00.000Z', 'v2 2026-06-02T09:00:00.000Z'], notPublic: [] }
+		);
+	});
+
+	test('is the time it was saved when the commit is from before that', async () => {
+		assert.deepEqual(await dated([{ versionId: 'v1', timestamp: TUESDAY, committedTime: MONDAY }]), {
+			published: ['v1 2026-06-02T09:00:00.000Z'],
+			notPublic: [],
+		});
+	});
+
+	test('is the time it was saved when the commit is from the time the next version was saved, or later', async () => {
+		assert.deepEqual(
+			await dated([
+				{ versionId: 'v3', timestamp: FRIDAY },
+				// Committed again after the next version was saved, so the commit is not the publish of the version
+				{ versionId: 'v2', timestamp: WEDNESDAY, committedTime: SATURDAY },
+				{ versionId: 'v1', timestamp: MONDAY, committedTime: WEDNESDAY },
+			]),
+			{
+				published: ['v1 2026-06-01T14:00:00.000Z', 'v2 2026-06-03T09:00:00.000Z', 'v3 2026-06-05T08:00:00.000Z'],
+				notPublic: [],
+			}
+		);
+	});
+
+	test('is the time it was saved when the commit is from the time the content was unpublished, or later', async () => {
+		const unpublished = (committedTime: string) =>
+			dated([{ versionId: 'v1', timestamp: MONDAY, committedTime, unpublishedTime: WEDNESDAY }]);
+
+		assert.deepEqual(await unpublished(WEDNESDAY), { published: ['v1 2026-06-01T14:00:00.000Z'], notPublic: [] });
+		assert.deepEqual(await unpublished(FRIDAY), { published: ['v1 2026-06-01T14:00:00.000Z'], notPublic: [] });
+		// A commit from before the content was unpublished is used
+		assert.deepEqual(await unpublished(TUESDAY), { published: ['v1 2026-06-02T09:00:00.000Z'], notPublic: [] });
+	});
+
+	test('is the time of its commit also when XP dates an unpublishing before the version was saved', async () => {
+		assert.deepEqual(
+			await dated([{ versionId: 'v1', timestamp: TUESDAY, committedTime: WEDNESDAY, unpublishedTime: MONDAY }]),
+			{ published: ['v1 2026-06-03T09:00:00.000Z'], notPublic: [] }
+		);
+	});
+
+	test('can not be found when the time of its commit or its publish.from cannot be read, and the client rejects', async () => {
+		await assert.rejects(dated([{ versionId: 'v1', timestamp: MONDAY, committedTime: 'i morgen' }]), {
+			message: `XP sent a time that can't be read for ${PAGE}:no: i morgen`,
+		});
+		await assert.rejects(dated([{ versionId: 'v1', timestamp: MONDAY, publishFromTime: 'på fredag' }]), {
+			message: `XP sent a time that can't be read for ${PAGE}:no: på fredag`,
+		});
+	});
+});
+
+describe('a version that has never been the published one', () => {
+	test('is a version that was scheduled, of content that was unpublished before that time', async () => {
+		const { client } = clientFor({
+			[`${SERVICES}/content?id=${PAGE}&locale=no`]: json({
+				contentRaw: {},
+				versions: [{ versionId: 'v1', timestamp: MONDAY, publishFromTime: FRIDAY, unpublishedTime: WEDNESDAY }],
+			}),
+		});
+
+		const answer = await client.content(PAGE, 'no');
+
+		assert.deepEqual(answer?.versions, []);
+		assert.deepEqual(answer?.notPublic, [
+			{
+				id: 'v1',
+				contentId: PAGE,
+				locale: 'no',
+				// The time it was scheduled for
+				publishedAt: '2026-06-05T08:00:00.000Z',
+				savedAt: '2026-06-01T14:00:00.000Z',
+				unpublishedAt: '2026-06-03T09:00:00.000Z',
+				reason: 'never-public',
+			},
+		]);
+	});
+
+	test('is a version that was scheduled, whose next version was pushed before that time', async () => {
+		assert.deepEqual(
+			await dated([
+				// An edit of the scheduled content, published on the Wednesday. It has the same publish.from.
+				{ versionId: 'v2', timestamp: WEDNESDAY, publishFromTime: FRIDAY },
+				{ versionId: 'v1', timestamp: MONDAY, publishFromTime: FRIDAY },
+			]),
+			{ published: ['v2 2026-06-05T08:00:00.000Z'], notPublic: ['v1 never-public'] }
+		);
+	});
+
+	test('is not a version whose next version was saved before the time it was scheduled for, and pushed after it', async () => {
+		assert.deepEqual(
+			await dated([
+				{ versionId: 'v2', timestamp: WEDNESDAY, committedTime: SATURDAY, publishFromTime: FRIDAY },
+				{ versionId: 'v1', timestamp: MONDAY, publishFromTime: FRIDAY },
+			]),
+			{ published: ['v1 2026-06-05T08:00:00.000Z', 'v2 2026-06-06T10:00:00.000Z'], notPublic: [] }
+		);
+	});
+
+	test('is a version of content that was unpublished at the very time the version was scheduled for', async () => {
+		assert.deepEqual(
+			await dated([{ versionId: 'v1', timestamp: MONDAY, publishFromTime: FRIDAY, unpublishedTime: FRIDAY }]),
+			{ published: [], notPublic: ['v1 never-public'] }
+		);
+	});
+
+	test('is not a version of content that XP dates an unpublishing of at the very time the version was saved', async () => {
+		assert.deepEqual(await dated([{ versionId: 'v1', timestamp: MONDAY, unpublishedTime: MONDAY }]), {
+			published: ['v1 2026-06-01T14:00:00.000Z'],
+			notPublic: [],
+		});
+	});
+
+	test('is a version that is scheduled for a time after the clock, and not one that is scheduled for that very time', async () => {
+		const scheduled = [{ versionId: 'v1', timestamp: MONDAY, publishFromTime: FRIDAY }];
+
+		assert.deepEqual(await dated(scheduled, () => new Date(WEDNESDAY)), {
+			published: [],
+			notPublic: ['v1 not-public-yet'],
+		});
+		assert.deepEqual(await dated(scheduled, () => new Date(FRIDAY)), {
+			published: ['v1 2026-06-05T08:00:00.000Z'],
+			notPublic: [],
+		});
+	});
+
+	test('is decided with the clock of the machine when no clock is given', async () => {
+		assert.deepEqual(
+			await dated([
+				{ versionId: 'v2', timestamp: '2020-02-01T00:00:00Z', publishFromTime: '2999-01-01T00:00:00Z' },
+				{
+					versionId: 'v1',
+					timestamp: '2020-01-01T00:00:00Z',
+					publishFromTime: '2020-01-02T00:00:00Z',
+					unpublishedTime: '2020-01-20T00:00:00Z',
+				},
+			]),
+			{ published: ['v1 2020-01-02T00:00:00.000Z'], notPublic: ['v2 not-public-yet'] }
+		);
+	});
+
+	test('is "never-public", and not "not-public-yet", when the content was unpublished before a time that has not come', async () => {
+		assert.deepEqual(
+			await dated(
+				[{ versionId: 'v1', timestamp: MONDAY, publishFromTime: FRIDAY, unpublishedTime: WEDNESDAY }],
+				() => new Date(TUESDAY)
+			),
+			{ published: [], notPublic: ['v1 never-public'] }
+		);
+	});
+
+	test('is listed oldest first, with the others', async () => {
+		assert.deepEqual(
+			await dated(
+				[
+					{ versionId: 'v3', timestamp: '2026-06-10T00:00:00Z', publishFromTime: '2026-06-12T00:00:00Z' },
+					{ versionId: 'v2', timestamp: WEDNESDAY, publishFromTime: FRIDAY, unpublishedTime: '2026-06-04T00:00:00Z' },
+					{ versionId: 'v1', timestamp: MONDAY, unpublishedTime: TUESDAY },
+				],
+				() => new Date('2026-06-11T00:00:00Z')
+			),
+			{ published: ['v1 2026-06-01T14:00:00.000Z'], notPublic: ['v2 never-public', 'v3 not-public-yet'] }
+		);
 	});
 });
 

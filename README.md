@@ -72,7 +72,7 @@ To try the stylesheet on another page, add its URL to `dev-pages.txt`.
 
 - **Dev:** run the workflow "Deploy to dev".
 - **Prod:** run the workflow "Deploy to prod". It also deploys the alerts in `.nais/alerts.yml`.
-- **The replay, in dev:** run the workflow "Deploy the replay to dev". The deploy starts a run of the replay. See
+- **The replay, in dev:** run the workflow "Run a replay in dev". The deploy starts a run of the replay. See
   "Replay the history in XP".
 
 Before the first deploy to an environment:
@@ -229,8 +229,9 @@ await createIngester({ source, sink }).capturePublished({ id, locale: 'no', vers
 
 `pnpm replay` goes through the versions that XP has of every page, oldest first, and stores a snapshot for each time a
 page changed. It is run once, on an empty archive, before the app is started. The snapshots get the time the page
-started to look like that, and the cause `replay`. [AGENTS.md](AGENTS.md) has the rules and every setting, under "The
-replay".
+started to look like that, and the cause `replay`. A version that was saved on a Monday and published on the Tuesday
+gets the Tuesday, and a version that was scheduled gets the time it was scheduled for. A version that was scheduled and
+never published is left out. [AGENTS.md](AGENTS.md) has the rules and every setting, under "The replay".
 
 ```bash
 SERVICE_SECRET=$(nais secret get nav-enonicxp-dev1 --environment dev-gcp --team navno --with-values --reason "replay test in dev" --output json | jq -r '.data[] | select(.key == "SERVICE_SECRET").value // empty') XP_ORIGIN=https://www.dev.nav.no RENDER_URL=https://www.intern.dev.nav.no/render-from-props PUBLIC_ORIGIN=https://www.ekstern.dev.nav.no ARCHIVE_DIR=captures/replay-dev REPLAY_MAX_PAGES=5 pnpm replay
@@ -239,11 +240,41 @@ SERVICE_SECRET=$(nais secret get nav-enonicxp-dev1 --environment dev-gcp --team 
 This replays the first five pages that XP in dev lists into the directory `captures/replay-dev`, and writes
 `captures/replay-dev/index.html`: a table of the pages, with a link to the latest snapshot of each. To start over,
 remove the directory. It runs on a machine on naisdevice: XP's services and the frontend's `/render-from-props` both
-answer there, and both check only the secret. XP has to run the branch `archive-replay-support` of nav-enonicxp.
+answer there, and both check only the secret. XP has to run the branch `archive-replay-support` of nav-enonicxp. With
+the change that adds `committedTime` to its list of versions, XP sends the time each version was published. From an XP
+without it, a version that was not scheduled gets the time it was saved.
 
 Before the first page, the replay lists all the content of the layer in XP. That took 3 to 5 minutes for the `no` layer
 in dev, with or without `REPLAY_MAX_PAGES`. It logs `Listing the content of a layer in XP` after each answer from XP in
 that time.
+
+A run also stores an audit: a line for each page that it is done with, and a line for everything that it left out, with
+the reason. For a run into a directory, the audit is the file `replay-audit.jsonl` in that directory, with one JSON
+object on each line. The lines of a run come after the lines of the runs before it. These are the lines of a run of two
+pages against the fake XP that the tests use. One version of `/dagpenger` was not a page, a file that the page links to
+could not be stored, and XP failed for `/aap`:
+
+```json
+{"kind":"run-started","settings":{"publicOrigin":"https://www.nav.no","defaultLocale":"no","followSharedContent":true,"skipFailedRenders":false,"concurrency":1,"maxFailuresInARow":10},"run":"2026-12-03T14:22:00.405Z","at":"2026-12-03T14:22:00.406Z"}
+{"kind":"left-out","key":"aaaaaaaa-0000-4000-8000-000000000001:no","path":"/dagpenger","what":"version","reason":"not-a-page","version":"v1","asOf":"2026-01-01T00:00:00.000Z","run":"2026-12-03T14:22:00.405Z","at":"2026-12-03T14:22:00.420Z"}
+{"kind":"left-out","key":"aaaaaaaa-0000-4000-8000-000000000001:no","path":"/dagpenger","what":"file","reason":"not-stored","version":"v2","asOf":"2026-02-01T00:00:00.000Z","url":"https://www.nav.no/_/attachment/download/dddddddd-0000-4000-8000-000000000001:2c4c1cec3e0101874ad39b249d24399f2df128d3/tall.pdf","detail":"The link has the fingerprint 2c4c1cec3e0101874ad39b249d24399f2df128d3, and the version of the file from 2025-12-01T00:00:00.000Z has 96de49fcfed93816c4d4f19cd8c2c56c099b1abf","run":"2026-12-03T14:22:00.405Z","at":"2026-12-03T14:22:00.425Z"}
+{"kind":"page","key":"aaaaaaaa-0000-4000-8000-000000000001:no","path":"/dagpenger","outcome":"replayed","versions":2,"renders":1,"stored":1,"unchanged":0,"skipped":1,"leftOut":2,"filesStored":0,"filesMissing":1,"run":"2026-12-03T14:22:00.405Z","at":"2026-12-03T14:22:00.426Z"}
+{"kind":"page","key":"aaaaaaaa-0000-4000-8000-000000000002:no","path":"/aap","outcome":"stopped","versions":0,"renders":0,"stored":0,"unchanged":0,"skipped":0,"leftOut":0,"filesStored":0,"filesMissing":0,"detail":"XP's content service answered 500 for aaaaaaaa-0000-4000-8000-000000000002:no: Fake failure","run":"2026-12-03T14:22:00.405Z","at":"2026-12-03T14:22:00.426Z"}
+{"kind":"run-ended","pages":2,"replayed":1,"alreadyReplayed":0,"failed":1,"versions":2,"renders":1,"stored":1,"unchanged":0,"skipped":1,"leftOut":2,"filesStored":0,"filesMissing":1,"notStarted":0,"run":"2026-12-03T14:22:00.405Z","at":"2026-12-03T14:22:00.426Z"}
+```
+
+`jq` reads the file. The first command prints everything that was left out, and the second prints the pages whose
+replay stopped:
+
+```bash
+jq -c 'select(.kind == "left-out")' captures/replay-dev/replay-audit.jsonl
+```
+
+```bash
+jq -c 'select(.kind == "page" and .outcome == "stopped")' captures/replay-dev/replay-audit.jsonl
+```
+
+[AGENTS.md](AGENTS.md) has what the lines mean, under "The audit of the replay".
 
 The first part of the command reads the secret with the [`nais` CLI](https://doc.nais.io/services/secrets/how-to/get-platform-secret/),
 into a variable that only this command gets, so the secret is not shown. `nav-enonicxp-dev1` is the Nais secret that XP
@@ -254,8 +285,9 @@ Without `ARCHIVE_DIR`, the replay stores in OpenSearch and the bucket, with the 
 run in a pod on Nais, because the bucket is written to as the service account of the pod. On Nais, the replay is the
 Naisjob in `.nais/replay.yml`:
 
-1. Run the workflow "Deploy the replay to dev". The deploy starts a run of 20 pages. It stores in a test archive of its
-   own: the indices whose names start with `replay-test-`, and the bucket `navno-cms-archive-replay-test-dev`.
+1. Run the workflow "Run a replay in dev". The deploy starts a run of 20 pages. It stores in a test archive of its
+   own: the indices whose names start with `replay-test-`, and the bucket `navno-cms-archive-replay-test-dev`. The audit
+   of the run is in the index `replay-test-ingestion-replay-audit-v1`.
 2. For the next run, open the job `navno-cms-archive-replay` in Nais Console. Change the settings with "Set environment
    variables", such as `REPLAY_MAX_PAGES` or `REPLAY_CONCURRENCY`, and start the run with "Trigger run". The settings
    are kept until the next deploy. Leave `REPLAY_INDEX_PREFIX` as it is, so that the run stays in the test archive.

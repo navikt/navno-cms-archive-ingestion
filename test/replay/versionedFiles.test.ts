@@ -111,6 +111,74 @@ describe('fetching a file as it was at a time', () => {
 		});
 	});
 
+	test('fetches the version that was saved last at the time, also when that version was published after the time', async () => {
+		const { fetchFileAsOf, xp } = fetcherFor([
+			{
+				...spreadsheet(),
+				versions: [
+					{ id: 'm1', time: JANUARY, bytes: 'Tall fra januar' },
+					// Saved on 1 February, and published on 1 March
+					{ id: 'm2', time: FEBRUARY, committedTime: MARCH, bytes: 'Tall fra februar' },
+				],
+			},
+		]);
+
+		const file = await fetchFileAsOf('no', '2026-02-15T00:00:00.000Z')(linkTo(FILE, 'Tall fra februar', 'tall.xlsx'));
+
+		assert.equal(Buffer.from(file.bytes).toString(), 'Tall fra februar');
+		assert.deepEqual(
+			xp.requestsTo('attachment').map(({ params }) => params.versionId),
+			['m2']
+		);
+	});
+
+	test('has the time the version was saved in the reason for rejecting, also for a version that was published later', async () => {
+		const { fetchFileAsOf } = fetcherFor([
+			{
+				...spreadsheet(),
+				versions: [
+					// Saved on 1 January, and published on 10 January
+					{ id: 'm1', time: JANUARY, committedTime: '2026-01-10T00:00:00Z', bytes: 'Tall fra januar' },
+					{ id: 'm2', time: MARCH, bytes: 'Tall fra mars' },
+				],
+			},
+		]);
+
+		await assert.rejects(fetchFileAsOf('no', FEBRUARY)(linkTo(FILE, 'Tall fra mars', 'tall.xlsx')), {
+			message: `The link has the fingerprint ${sha1('Tall fra mars')}, and the version of the file from ${JANUARY} has ${sha1('Tall fra januar')}`,
+		});
+	});
+
+	test('does not fetch a version that was never public', async () => {
+		const { fetchFileAsOf, xp } = fetcherFor([
+			{
+				...spreadsheet(),
+				versions: [
+					{ id: 'm1', time: JANUARY, bytes: 'Tall fra januar' },
+					// Scheduled on 1 February for 1 April, and unpublished on 1 March
+					{
+						id: 'm2',
+						time: FEBRUARY,
+						publishFrom: '2026-04-01T00:00:00Z',
+						unpublishedTime: MARCH,
+						bytes: 'Tall som aldri ble publisert',
+					},
+				],
+			},
+		]);
+
+		await assert.rejects(
+			fetchFileAsOf('no', '2026-02-15T00:00:00.000Z')(linkTo(FILE, 'Tall som aldri ble publisert', 'tall.xlsx')),
+			{
+				message: `The link has the fingerprint ${sha1('Tall som aldri ble publisert')}, and the version of the file from ${JANUARY} has ${sha1('Tall fra januar')}`,
+			}
+		);
+		assert.deepEqual(
+			xp.requestsTo('attachment').map(({ params }) => params.versionId),
+			['m1']
+		);
+	});
+
 	// Found by the third run against XP, on 2026-12-01. A page had one version, from 2019-12-01T19:46:03.057Z, and XP
 	// had no version from that time or earlier of any of the six files that the page links to.
 	test('fetches the oldest version when every version that XP has of the file is from after the time', async () => {

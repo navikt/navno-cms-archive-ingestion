@@ -220,6 +220,7 @@ describe('the report', () => {
 			stored: 1,
 			unchanged: 1,
 			skipped: 1,
+			leftOut: 1,
 			filesStored: 0,
 			filesMissing: 0,
 		});
@@ -240,6 +241,7 @@ describe('the report', () => {
 					stored: 1,
 					unchanged: 0,
 					skipped: 0,
+					leftOut: 0,
 					filesStored: 0,
 					filesMissing: 0,
 					path: '/aap',
@@ -253,6 +255,7 @@ describe('the report', () => {
 					stored: 1,
 					unchanged: 0,
 					skipped: 0,
+					leftOut: 0,
 					filesStored: 0,
 					filesMissing: 0,
 					path: '/dagpenger',
@@ -431,5 +434,473 @@ describe('the run as a whole', () => {
 			twoAtATime.xp.requestsTo('content').filter(({ params }) => params.id === FRAGMENT && !params.versionId).length,
 			1
 		);
+	});
+});
+
+describe('the audit of a run', () => {
+	// The counts of a page with one version that was stored
+	const oneStored = {
+		versions: 1,
+		renders: 1,
+		stored: 1,
+		unchanged: 0,
+		skipped: 0,
+		leftOut: 0,
+		filesStored: 0,
+		filesMissing: 0,
+	};
+	// The counts of a page that nothing was done for
+	const nothing = { ...oneStored, versions: 0, renders: 0, stored: 0 };
+
+	test('starts with a line that has the settings of the run, and stores it before XP is asked for anything', async () => {
+		const { replay, audit, xp, slowAudit } = setUp([page(PAGE, '/aap')]);
+		const notWaitedFor = slowAudit();
+
+		await replay();
+
+		assert.deepEqual(audit.lines[0], {
+			kind: 'run-started',
+			settings: {
+				publicOrigin: 'https://www.nav.no',
+				defaultLocale: 'no',
+				followSharedContent: true,
+				skipFailedRenders: false,
+				concurrency: 1,
+				maxFailuresInARow: 10,
+			},
+		});
+		assert.deepEqual(notWaitedFor, []);
+		assert.ok(xp.requests.length > 0);
+	});
+
+	test('has every setting that the run was given in its first line', async () => {
+		const { replay, audit } = setUp([page(PAGE, '/aap', { locales: ['no', 'nn'] })]);
+
+		await replay({
+			defaultLocale: 'nn',
+			locales: ['nn'],
+			contentIds: [PAGE],
+			maxPages: 5,
+			followSharedContent: false,
+			skipFailedRenders: true,
+			concurrency: 2,
+			maxFailuresInARow: 3,
+		});
+
+		assert.deepEqual(audit.lines[0], {
+			kind: 'run-started',
+			settings: {
+				publicOrigin: 'https://www.nav.no',
+				defaultLocale: 'nn',
+				locales: ['nn'],
+				contentIds: [PAGE],
+				maxPages: 5,
+				followSharedContent: false,
+				skipFailedRenders: true,
+				concurrency: 2,
+				maxFailuresInARow: 3,
+			},
+		});
+	});
+
+	test('has a line for each page when the run is done with it: replayed with its counts, or stopped with the reason', async () => {
+		const { replay, pageLines, xp, slowAudit } = setUp([page(PAGE, '/aap'), page(OTHER_PAGE, '/dagpenger')]);
+		const notWaitedFor = slowAudit();
+		xp.fail(`id=${PAGE}`, 500);
+
+		await replay();
+
+		assert.deepEqual(pageLines(), [
+			{
+				key: `${PAGE}:no`,
+				path: '/aap',
+				outcome: 'stopped',
+				...nothing,
+				detail: `XP's content service answered 500 for ${PAGE}:no: Fake failure`,
+			},
+			{ key: `${OTHER_PAGE}:no`, path: '/dagpenger', outcome: 'replayed', ...oneStored },
+		]);
+		// The next page was started when the line of the page that stopped was stored
+		assert.deepEqual(notWaitedFor, []);
+	});
+
+	test('has the counts of what was stored before a page stopped in the line of the page', async () => {
+		const { replay, pageLines, xp } = setUp([
+			page(PAGE, '/aap', {
+				versions: [
+					{ id: 'v1', time: JANUARY, html: '<p>Første</p>' },
+					{ id: 'v2', time: FEBRUARY, html: '<p>Andre</p>' },
+				],
+			}),
+		]);
+		xp.fail('versionId=v2', 500);
+
+		await replay();
+
+		assert.deepEqual(pageLines(), [
+			{
+				key: `${PAGE}:no`,
+				path: '/aap',
+				outcome: 'stopped',
+				...oneStored,
+				versions: 2,
+				detail: `XP's content service answered 500 for ${PAGE}:no:v2: Fake failure`,
+			},
+		]);
+	});
+
+	test('has the line `already-replayed` for a page that an earlier run replayed to the end', async () => {
+		const { replay, pageLines, audit, slowAudit } = setUp([page(PAGE, '/aap'), page(OTHER_PAGE, '/dagpenger')]);
+		const progress = memoryProgress();
+		await replay({ progress, maxPages: 1 });
+		audit.lines.length = 0;
+		const notWaitedFor = slowAudit();
+
+		const report = await replay({ progress });
+
+		assert.deepEqual(pageLines(), [
+			{ key: `${PAGE}:no`, path: '/aap', outcome: 'already-replayed' },
+			{ key: `${OTHER_PAGE}:no`, path: '/dagpenger', outcome: 'replayed', ...oneStored },
+		]);
+		assert.equal(report.alreadyReplayed, 1);
+		assert.deepEqual(notWaitedFor, []);
+	});
+
+	test('counts a page as failed, and not as already replayed, when its line `already-replayed` can not be stored', async () => {
+		const { replay, audit } = setUp([page(PAGE, '/aap')]);
+		const progress = memoryProgress();
+		await replay({ progress });
+		audit.record = async (line) => {
+			if (line.kind === 'page') throw new Error('No space left on device');
+		};
+
+		const report = await replay({ progress });
+
+		assert.equal(report.failed, 1);
+		assert.equal(report.alreadyReplayed, 0);
+	});
+
+	test('ends with a line that has the report, and no page that was not started, when it went through every page', async () => {
+		const { replay, audit } = setUp([page(PAGE, '/aap'), page(OTHER_PAGE, '/dagpenger')]);
+
+		const report = await replay();
+
+		assert.deepEqual(audit.lines.at(-1), {
+			kind: 'run-ended',
+			pages: 2,
+			replayed: 2,
+			alreadyReplayed: 0,
+			failed: 0,
+			...oneStored,
+			versions: 2,
+			renders: 2,
+			stored: 2,
+			notStarted: 0,
+		});
+		assert.deepEqual(audit.lines.at(-1), { kind: 'run-ended', ...report, notStarted: 0 });
+		assert.deepEqual(
+			audit.lines.map(({ kind }) => kind),
+			['run-started', 'page', 'page', 'run-ended']
+		);
+	});
+
+	test('ends with a line that has the reason the run stopped, and the number of pages that were not started', async () => {
+		const { replay, audit, pageLines, xp } = setUp([
+			page(PAGE, '/aap'),
+			page(OTHER_PAGE, '/dagpenger'),
+			page(THIRD_PAGE, '/sykepenger'),
+			page('aaaaaaaa-0000-4000-8000-000000000004', '/uforetrygd'),
+		]);
+		xp.fail('/content', 503);
+
+		const report = await replay({ maxFailuresInARow: 2 });
+
+		assert.deepEqual(audit.lines.at(-1), {
+			kind: 'run-ended',
+			pages: 4,
+			replayed: 0,
+			alreadyReplayed: 0,
+			failed: 2,
+			...nothing,
+			stopped: `2 pages in a row could not be replayed. The last reason: XP's content service answered 503 for ${OTHER_PAGE}:no: Fake failure`,
+			notStarted: 2,
+		});
+		assert.equal(report.stopped, audit.lines.at(-1)?.stopped);
+		// The two pages that were not started have no line of their own
+		assert.deepEqual(
+			pageLines().map(({ key, outcome }) => `${String(key)} ${String(outcome)}`),
+			[`${PAGE}:no stopped`, `${OTHER_PAGE}:no stopped`]
+		);
+	});
+
+	test('counts a page that an earlier run replayed as started, in the number of pages that were not started', async () => {
+		const { replay, audit, xp } = setUp([
+			page(PAGE, '/aap'),
+			page(OTHER_PAGE, '/dagpenger'),
+			page(THIRD_PAGE, '/sykepenger'),
+		]);
+		const progress = memoryProgress();
+		await replay({ progress, maxPages: 1 });
+		xp.fail('/content', 503);
+
+		await replay({ progress, maxFailuresInARow: 1 });
+
+		const last = audit.lines.at(-1);
+		assert.deepEqual(
+			{
+				pages: last?.pages,
+				alreadyReplayed: last?.alreadyReplayed,
+				failed: last?.failed,
+				notStarted: last?.notStarted,
+			},
+			{ pages: 3, alreadyReplayed: 1, failed: 1, notStarted: 1 }
+		);
+	});
+
+	test('has a line for an id in `contentIds` that XP lists no page for, and counts it as left out', async () => {
+		const { replay, leftOut, audit, slowAudit } = setUp([page(PAGE, '/aap'), page(OTHER_PAGE, '/dagpenger')]);
+		const notWaitedFor = slowAudit();
+
+		const report = await replay({ contentIds: [OTHER_PAGE, FRAGMENT] });
+
+		assert.deepEqual(leftOut(), [{ contentId: FRAGMENT, what: 'page', reason: 'not-listed' }]);
+		assert.equal(report.leftOut, 1);
+		assert.equal(audit.lines.at(-1)?.leftOut, 1);
+		// Before the first page is replayed
+		assert.deepEqual(
+			audit.lines.map(({ kind }) => kind),
+			['run-started', 'left-out', 'page', 'run-ended']
+		);
+		assert.deepEqual(notWaitedFor, []);
+	});
+
+	test('has the total of what the pages left out in the report, with the ids that XP lists no page for', async () => {
+		const notAPage = { id: 'v1', time: JANUARY, html: '<p>Lenke</p>', notAPage: true };
+		const { replay, leftOut, pageLines } = setUp([
+			page(PAGE, '/aap', { versions: [notAPage] }),
+			page(OTHER_PAGE, '/dagpenger', { versions: [notAPage] }),
+		]);
+
+		const report = await replay({ contentIds: [PAGE, OTHER_PAGE, FRAGMENT] });
+
+		assert.equal(report.leftOut, 3);
+		assert.equal(leftOut().length, 3);
+		assert.deepEqual(
+			pageLines().map((line) => line.leftOut),
+			[1, 1]
+		);
+	});
+
+	test('stores the line of a page before it records the page as done', async () => {
+		const { replay, pageLines, slowAudit } = setUp([page(PAGE, '/aap')]);
+		slowAudit();
+		const progress = memoryProgress();
+		const { markDone } = progress;
+		const linesWhenDone: number[] = [];
+		progress.markDone = async (key) => {
+			linesWhenDone.push(pageLines().length);
+			await markDone(key);
+		};
+
+		await replay({ progress });
+
+		assert.deepEqual(linesWhenDone, [1]);
+	});
+
+	test('does not record a page as done when its line can not be stored, and counts it as failed', async () => {
+		const { replay, audit, pageLines, lines } = setUp([page(PAGE, '/aap')]);
+		const progress = memoryProgress();
+		const { record } = audit;
+		audit.record = async (line) => {
+			if (line.kind === 'page') throw new Error('No space left on device');
+			await record(line);
+		};
+
+		const report = await replay({ progress });
+
+		assert.deepEqual([...progress.done], []);
+		assert.equal(report.failed, 1);
+		assert.equal(report.replayed, 0);
+		assert.deepEqual(pageLines(), []);
+		assert.deepEqual(
+			lines.filter(({ level }) => level === 'error').map(({ message, details }) => ({ message, details })),
+			[
+				{ message: 'Could not replay a page', details: [{ key: `${PAGE}:no`, reason: 'No space left on device' }] },
+				{
+					message: 'Could not store the line of a page in the audit',
+					details: [{ key: `${PAGE}:no`, reason: 'No space left on device' }],
+				},
+			]
+		);
+		// The run still has its last line
+		assert.equal(audit.lines.at(-1)?.kind, 'run-ended');
+	});
+
+	test('gives a page the line `stopped` at a second attempt when its line `replayed` could not be stored', async () => {
+		const { replay, audit, pageLines } = setUp([page(PAGE, '/aap')]);
+		const progress = memoryProgress();
+		const { record } = audit;
+		let failures = 1;
+		audit.record = async (line) => {
+			if (line.kind === 'page' && failures > 0) {
+				failures -= 1;
+				throw new Error('OpenSearch answered 503 for PUT /ingestion-replay-audit-v1/_create/x');
+			}
+			await record(line);
+		};
+
+		const report = await replay({ progress });
+
+		assert.deepEqual(pageLines(), [
+			{
+				key: `${PAGE}:no`,
+				path: '/aap',
+				outcome: 'stopped',
+				...oneStored,
+				detail: 'OpenSearch answered 503 for PUT /ingestion-replay-audit-v1/_create/x',
+			},
+		]);
+		// A later run goes through the page again
+		assert.deepEqual([...progress.done], []);
+		assert.equal(report.failed, 1);
+		assert.equal(report.replayed, 0);
+	});
+
+	test('keeps the reason a page stopped in its line when the line is stored at the second attempt, and counts the page once', async () => {
+		const { replay, audit, pageLines, xp } = setUp([page(PAGE, '/aap')]);
+		xp.fail(`id=${PAGE}`, 500);
+		const { record } = audit;
+		let failures = 1;
+		audit.record = async (line) => {
+			if (line.kind === 'page' && failures > 0) {
+				failures -= 1;
+				throw new Error('OpenSearch answered 503 for PUT /ingestion-replay-audit-v1/_create/x');
+			}
+			await record(line);
+		};
+
+		const report = await replay();
+
+		assert.deepEqual(pageLines(), [
+			{
+				key: `${PAGE}:no`,
+				path: '/aap',
+				outcome: 'stopped',
+				...nothing,
+				detail: `XP's content service answered 500 for ${PAGE}:no: Fake failure`,
+			},
+		]);
+		assert.equal(report.failed, 1);
+	});
+
+	test('gives a page the line `stopped`, with the reason, when the sink could not be read for it', async () => {
+		const { replay, sink, pageLines } = setUp([page(PAGE, '/aap')]);
+		sink.latestSnapshot = async () => {
+			throw new Error('OpenSearch answered 503 for GET /ingestion-pages-v1/_doc/x');
+		};
+
+		await replay({ progress: memoryProgress([`${PAGE}:no`]) });
+
+		assert.deepEqual(pageLines(), [
+			{
+				key: `${PAGE}:no`,
+				path: '/aap',
+				outcome: 'stopped',
+				detail: 'OpenSearch answered 503 for GET /ingestion-pages-v1/_doc/x',
+			},
+		]);
+	});
+
+	test('gives a page one line, `replayed`, and counts it as failed, when its progress could not be recorded', async () => {
+		const { replay, pageLines } = setUp([page(PAGE, '/aap')]);
+		const progress = memoryProgress();
+		progress.markDone = async () => {
+			throw new Error('No space left on device');
+		};
+
+		const report = await replay({ progress });
+
+		assert.deepEqual(pageLines(), [{ key: `${PAGE}:no`, path: '/aap', outcome: 'replayed', ...oneStored }]);
+		assert.equal(report.failed, 1);
+		assert.equal(report.replayed, 0);
+	});
+
+	test('rejects when its first line can not be stored, and asks XP for nothing', async () => {
+		const { replay, audit, xp } = setUp([page(PAGE, '/aap')]);
+		audit.record = async () => {
+			throw new Error('No space left on device');
+		};
+
+		await assert.rejects(replay(), { message: 'No space left on device' });
+
+		assert.deepEqual(xp.requests, []);
+	});
+
+	test('rejects when the line for an id that XP lists no page for can not be stored, and replays no page', async () => {
+		const { replay, audit, xp, sink } = setUp([page(PAGE, '/aap')]);
+		const { record } = audit;
+		audit.record = async (line) => {
+			if (line.kind === 'left-out') throw new Error('No space left on device');
+			await record(line);
+		};
+
+		await assert.rejects(replay({ contentIds: [PAGE, FRAGMENT] }), { message: 'No space left on device' });
+
+		assert.deepEqual(xp.requestsTo('content'), []);
+		assert.deepEqual(sink.snapshots, []);
+	});
+
+	test('has the reason in its last line when XP can not list its content, and still rejects', async () => {
+		const { replay, audit, xp } = setUp([page(PAGE, '/aap')]);
+		xp.fail('/nodeList', 500);
+
+		await assert.rejects(replay(), { message: "XP's nodeList service answered 500 for no: Fake failure" });
+
+		assert.deepEqual(audit.lines.slice(1), [
+			{ kind: 'run-ended', stopped: "XP's nodeList service answered 500 for no: Fake failure" },
+		]);
+	});
+
+	test('returns the report, and logs an error, when its last line can not be stored', async () => {
+		const { replay, audit, lines } = setUp([page(PAGE, '/aap')]);
+		const { record } = audit;
+		audit.record = async (line) => {
+			if (line.kind === 'run-ended') throw new Error('No space left on device');
+			await record(line);
+		};
+
+		const report = await replay();
+
+		assert.equal(report.replayed, 1);
+		assert.deepEqual(lines.at(-1), {
+			level: 'error',
+			message: 'Could not store the last line of the run in the audit',
+			details: [{ reason: 'No space left on device' }],
+		});
+	});
+
+	test('has one line for each page, and the totals of them, when two pages are replayed at the same time', async () => {
+		const { replay, audit, pageLines } = setUp(threePagesWithAFragment());
+
+		await replay({ concurrency: 2 });
+
+		assert.deepEqual(
+			pageLines()
+				.map(({ key, outcome, stored }) => `${String(key)} ${String(outcome)} ${String(stored)}`)
+				.toSorted(),
+			[`${PAGE}:no replayed 3`, `${OTHER_PAGE}:no replayed 3`, `${THIRD_PAGE}:no replayed 3`]
+		);
+		assert.equal(audit.lines.at(-1)?.kind, 'run-ended');
+		assert.equal(audit.lines.at(-1)?.stored, 9);
+	});
+
+	test('stores nothing in an audit when none is given', async () => {
+		const { replay, audit } = setUp([page(PAGE, '/aap')]);
+
+		// `undefined` replaces the audit of these tests, so the run has none
+		const report = await replay({ audit: undefined });
+
+		assert.equal(report.replayed, 1);
+		assert.deepEqual(audit.lines, []);
 	});
 });

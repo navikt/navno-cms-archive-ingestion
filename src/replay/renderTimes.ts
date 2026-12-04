@@ -81,19 +81,38 @@ export type VersionToRender = {
 	/** The raw content of the version, which has the ids of the content it uses */
 	raw: Record<string, unknown>;
 	/**
-	 * What the frontend renders the version from, as XP made it for the time the version was saved. The render props of
-	 * an office page have the id of the editorial page that it shows, as `editorial._id`. The raw content doesn't.
+	 * What the frontend renders the version from, as XP made it for the time the version became the published one. The
+	 * render props of an office page have the id of the editorial page that it shows, as `editorial._id`. The raw
+	 * content doesn't.
 	 */
 	renderProps?: Record<string, unknown>;
 	/** The layer the page is in */
 	locale: string;
-	/** When the version was saved */
+	/** When the version became the published one: the `publishedAt` of the version */
 	time: string;
 	/**
-	 * When the version stopped being the published one: when the next version was saved, or when the page was
+	 * When the version stopped being the published one: when the next version became it, or when the page was
 	 * unpublished. Missing for the version that is published now.
 	 */
 	until?: string;
+};
+
+/**
+ * Shared content that the finder could not read from XP, and went on without. The times that it changed, or that what
+ * it uses changed, are then not among the times the finder returns.
+ *
+ * @example
+ * ```ts
+ * { content: '05097be7-158c-405c-94e5-b08c2be1f0c6:no', version: 'e82e52b6-7e13-4506-aa6e-e812b03e929b', reason: "XP's content service answered 500 for 05097be7-…:no:e82e52b6-…: Feilside - www.nav.no" }
+ * ```
+ */
+export type UnreadContent = {
+	/** The shared content, as `<content id>:<locale>` */
+	content: string;
+	/** The id of the version that XP could not return. Missing when XP could not list the versions of the content. */
+	version?: string;
+	/** What XP answered */
+	reason: string;
 };
 
 // The key of a version in the cache of what each version uses
@@ -114,7 +133,8 @@ const earlierOf = (a: string | undefined, b: string | undefined) =>
  * The first is always the time of the version itself. The others are the times that shared content changed while the
  * version was the published one. Shared content is a fragment, a global value, or content of one of the other types
  * in `SHARED_TYPES`. A page shows such content, and gets no new version in XP when the content changes. So the page as
- * visitors saw it changed at those times as well.
+ * visitors saw it changed at those times as well. The time that shared content changed is the time that a version of
+ * it became the published one, which is its `publishedAt`, and not the time the version was saved.
  *
  * It finds what a version uses from the content ids in its raw content, and follows chains: for a fragment that the
  * version uses, it reads each version of the fragment that was published in that time, and the shared content that
@@ -132,6 +152,10 @@ const earlierOf = (a: string | undefined, b: string | undefined) =>
  * version of a form that /aap shows. Without `skipUnreadableContent`, the finder rejects for every version of a page
  * that used the form in that time. With it, the time of that version of the form is still returned. Only the changes
  * to what that version of the form uses are left out.
+ *
+ * The function calls its second argument, when it has one, for each piece of shared content that it went on without.
+ * It does so each time a version depends on that content, also when XP was asked for it for an earlier page. The
+ * replay stores a line in its audit from it.
  *
  * @example
  * ```ts
@@ -155,6 +179,8 @@ export const createRenderTimeFinder = ({
 	// The ids of the shared content that each version of shared content uses, by `<content id>:<locale>:<version id>`.
 	// Only the ids are kept, and not the raw content they were found in: there can be 100 000 versions.
 	const sharedIdsByVersion = new Map<string, Promise<string[]>>();
+	// What XP could not return, by the key it has in one of the two caches above. Each cache has an empty list for it.
+	const unreadByKey = new Map<string, UnreadContent>();
 
 	const sharedIdsIn = (raw: Record<string, unknown>): string[] =>
 		[...contentIdsIn(raw)].filter((id) => SHARED_TYPES.has(nodes.typeOf(id) ?? ''));
@@ -172,17 +198,22 @@ export const createRenderTimeFinder = ({
 
 	// Reads something about shared content from XP. When XP fails and `skipUnreadableContent` is set, it logs the
 	// warning that is given and returns an empty list. That list is kept like an answer from XP, so XP is asked once,
-	// and the warning is logged once.
+	// and the warning is logged once. What could not be read is kept under `key`, the key of the list in its cache.
 	const readOrSkip = async <Item>(
+		key: string,
 		read: () => Promise<Item[]>,
 		warning: string,
-		details: Record<string, string>
+		unread: Omit<UnreadContent, 'reason'>,
+		// Not `time`: in a log line, that is the time of the line
+		versionTime?: string
 	): Promise<Item[]> => {
 		try {
 			return await read();
 		} catch (error) {
 			if (!skipUnreadableContent) throw error;
-			logger.warn(warning, { ...details, reason: messageOf(error) });
+			const reason = messageOf(error);
+			logger.warn(warning, { ...unread, ...(versionTime === undefined ? {} : { versionTime }), reason });
+			unreadByKey.set(key, { ...unread, reason });
 			return [];
 		}
 	};
@@ -190,6 +221,7 @@ export const createRenderTimeFinder = ({
 	const versionsOf = (id: string, locale: string): Promise<XpVersion[]> =>
 		cached(versionsByContent, `${id}:${locale}`, () =>
 			readOrSkip(
+				`${id}:${locale}`,
 				async () => {
 					const content = await xp.content(id, locale);
 					if (!content) return [];
@@ -208,16 +240,17 @@ export const createRenderTimeFinder = ({
 	const sharedIdsUsedBy = (version: XpVersion): Promise<string[]> =>
 		cached(sharedIdsByVersion, versionKey(version), () =>
 			readOrSkip(
+				versionKey(version),
 				async () => {
 					const content = await xp.content(version.contentId, version.locale, {
 						id: version.id,
-						time: version.time,
+						time: version.publishedAt,
 					});
 					return content ? sharedIdsIn(content.raw) : [];
 				},
 				'Could not read a version of shared content. The changes to what it uses are not followed.',
-				// Not `time`: in a log line, that is the time of the line
-				{ content: `${version.contentId}:${version.locale}`, version: version.id, versionTime: version.time }
+				{ content: `${version.contentId}:${version.locale}`, version: version.id },
+				version.publishedAt
 			)
 		);
 
@@ -233,37 +266,54 @@ export const createRenderTimeFinder = ({
 	//
 	// `path` has the ids that led here. A fragment that uses itself, directly or through other content, is not
 	// followed a second time.
+	//
+	// `onUnread` is called for what XP could not return of the content that is followed here: this time, or for an
+	// earlier page.
 	const addChanges = async (
 		sharedIds: string[],
 		locale: string,
 		from: string,
 		until: string | undefined,
 		path: string[],
-		times: Set<string>
+		times: Set<string>,
+		onUnread: (unread: UnreadContent) => void
 	): Promise<void> => {
+		const reportIfUnread = (key: string) => {
+			const unread = unreadByKey.get(key);
+			if (unread) onUnread(unread);
+		};
+
 		for (const id of sharedIds) {
 			if (path.includes(id)) continue;
 
+			const layer = nodes.layerOf(id, locale);
 			// oxlint-disable-next-line no-await-in-loop -- one request to XP at a time
-			const versions = await versionsOf(id, nodes.layerOf(id, locale));
+			const versions = await versionsOf(id, layer);
+			reportIfUnread(`${id}:${layer}`);
 			for (const [index, version] of versions.entries()) {
 				// The part of the period in which this version was the published one
-				const start = laterOf(version.time, from);
-				const end = earlierOf(versions[index + 1]?.time, until);
+				const start = laterOf(version.publishedAt, from);
+				const end = earlierOf(versions[index + 1]?.publishedAt, until);
 				if (end !== undefined && start >= end) continue;
 
-				if (version.time > from) times.add(version.time);
+				if (version.publishedAt > from) times.add(version.publishedAt);
 				// oxlint-disable-next-line no-await-in-loop -- one request to XP at a time
-				await addChanges(await sharedIdsUsedBy(version), locale, start, end, [...path, id], times);
+				const usedIds = await sharedIdsUsedBy(version);
+				reportIfUnread(versionKey(version));
+				// oxlint-disable-next-line no-await-in-loop -- one request to XP at a time
+				await addChanges(usedIds, locale, start, end, [...path, id], times, onUnread);
 			}
 		}
 	};
 
-	return async ({ raw, renderProps, locale, time, until }: VersionToRender): Promise<string[]> => {
+	return async (
+		{ raw, renderProps, locale, time, until }: VersionToRender,
+		onUnread: (unread: UnreadContent) => void = () => {}
+	): Promise<string[]> => {
 		const changes = new Set<string>();
 		if (followSharedContent) {
 			const followedIds = [...sharedIdsIn(raw), ...editorialPageIdsIn(renderProps)];
-			await addChanges(followedIds, locale, time, until, [], changes);
+			await addChanges(followedIds, locale, time, until, [], changes, onUnread);
 		}
 		// The times all have the same form, so sorting them as strings sorts them by time
 		return [time, ...[...changes].toSorted()];

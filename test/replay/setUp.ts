@@ -1,5 +1,6 @@
 // What the tests of the replay share: a replay that runs against a fake XP and stores in memory.
 import { createMemorySink, type Logger } from '../../src/ingest.ts';
+import type { Audit, AuditLine } from '../../src/replay/audit.ts';
 import { runReplay, type ReplayOptions } from '../../src/replay/replay.ts';
 import { createXpClient } from '../../src/replay/xpClient.ts';
 import { recordingLogger } from '../ingest/fakes.ts';
@@ -50,10 +51,43 @@ export const replayLogger = () => {
 };
 
 /**
+ * Makes an audit that keeps its lines in memory, as the replay gave them: without the `run` and the `at` that an audit
+ * in a file or in OpenSearch adds to each line.
+ *
+ * A test makes it fail by replacing `record`, as a test replaces a method of the memory sink.
+ *
+ * @example
+ * ```ts
+ * const audit = memoryAudit();
+ * await audit.record({ kind: 'page', key: 'baf59cae-6de9-48fb-b8fb-4d873a275112:no', outcome: 'replayed' });
+ * audit.lines; // [{ kind: 'page', key: 'baf59cae-6de9-48fb-b8fb-4d873a275112:no', outcome: 'replayed' }]
+ * ```
+ */
+export const memoryAudit = (): Audit & { lines: AuditLine[] } => {
+	const lines: AuditLine[] = [];
+	return {
+		lines,
+		record: async (line) => {
+			lines.push(line);
+		},
+	};
+};
+
+// The lines of one kind in a memory audit, in the order they were stored, each without its `kind`
+const linesOfKind = (audit: { lines: AuditLine[] }, wanted: AuditLine['kind']): Record<string, unknown>[] =>
+	audit.lines
+		.filter(({ kind }) => kind === wanted)
+		.map((line) => {
+			const { kind: _, ...fields } = line;
+			return fields;
+		});
+
+/**
  * Makes a replay for a fake XP, with everything a test needs to run it and to see what it did:
  *
  * - XP and the frontend are the fake from `fakeXp()`, with the content that is given.
  * - The sink is a memory sink.
+ * - The audit is a memory audit.
  * - A request that fails is not sent again, so a test of a failure doesn't wait.
  *
  * @example
@@ -71,6 +105,7 @@ export const replayLogger = () => {
 export const setUp = (contents: FakeContent[], fake?: Parameters<typeof fakeXp>[1]) => {
 	const xp = fakeXp(contents, fake);
 	const sink = createMemorySink();
+	const audit = memoryAudit();
 	const { logger, lines } = replayLogger();
 	const client = createXpClient({ origin: XP, renderUrl: RENDER, secret: SECRET, fetch: xp.fetch, retries: 0 });
 
@@ -78,11 +113,35 @@ export const setUp = (contents: FakeContent[], fake?: Parameters<typeof fakeXp>[
 		xp,
 		client,
 		sink,
+		audit,
 		logger,
 		lines,
 		/** Runs the replay. `options` replace the ones above. */
 		replay: (options: Partial<ReplayOptions> = {}) =>
-			runReplay({ xp: client, sink, publicOrigin: PUBLIC_ORIGIN, logger, ...options }),
+			runReplay({ xp: client, sink, publicOrigin: PUBLIC_ORIGIN, audit, logger, ...options }),
+		/**
+		 * Makes the audit take a moment to store each line, as OpenSearch does. Returns a list that gets each line
+		 * that the replay did not wait for: XP or the frontend got a request, or the sink got a snapshot, while the
+		 * line was being stored. It is for a replay of one page at a time.
+		 */
+		slowAudit: (): AuditLine[] => {
+			const notWaitedFor: AuditLine[] = [];
+			const { record } = audit;
+			audit.record = async (line) => {
+				const before = xp.requests.length + sink.snapshots.length;
+				// The fake XP takes one turn of the event loop to answer. This takes several.
+				await new Promise((resolve) => {
+					setTimeout(resolve, 2);
+				});
+				if (xp.requests.length + sink.snapshots.length !== before) notWaitedFor.push(line);
+				await record(line);
+			};
+			return notWaitedFor;
+		},
+		/** The lines of the audit for what was left out, in the order they were stored, each without its `kind` */
+		leftOut: () => linesOfKind(audit, 'left-out'),
+		/** The lines of the audit for the pages that the run is done with, in the order they were stored */
+		pageLines: () => linesOfKind(audit, 'page'),
 		/** The snapshots of a page, in the order they were stored, each as its time, its status and its HTML */
 		history: (key: string) =>
 			sink.snapshots

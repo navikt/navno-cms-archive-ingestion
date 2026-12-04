@@ -30,6 +30,11 @@ export type XpClientOptions = {
 	 * longer.
 	 */
 	retryDelay?: number;
+	/**
+	 * @default () => new Date()
+	 * The clock. A version that XP has scheduled for a later time than this is not public yet.
+	 */
+	now?: () => Date;
 };
 
 /**
@@ -51,10 +56,12 @@ export type XpNode = {
 };
 
 /**
- * One published version of content in XP.
+ * One version of content in XP that has been the published one: the version that the site served.
  *
  * @example
- * `{ id: '0a1b2c', contentId: 'baf59cae-6de9-48fb-b8fb-4d873a275112', locale: 'no', time: '2026-11-03T15:07:37.045Z' }`
+ * A version that was saved on Monday 2 November 2026 and published the day after:
+ *
+ * `{ id: '0a1b2c', contentId: 'baf59cae-6de9-48fb-b8fb-4d873a275112', locale: 'no', publishedAt: '2026-11-03T08:00:00.000Z', savedAt: '2026-11-02T15:07:37.045Z' }`
  */
 export type XpVersion = {
 	/** The id of the version */
@@ -65,11 +72,34 @@ export type XpVersion = {
 	 */
 	contentId: string;
 	locale: string;
-	/** When the version was saved, as `2026-11-03T15:07:37.045Z`: the form the archive writes every time in */
-	time: string;
+	/**
+	 * When the version became the published one, as `2026-11-03T08:00:00.000Z`: the form the archive writes every time
+	 * in. It is the time the version was published, or the time it was scheduled for when that is later. For a version
+	 * that XP sends no time of publishing for, it is the time the version was saved.
+	 */
+	publishedAt: string;
+	/** When the version was saved. It is the time that XP has as the `timestamp` of the version. */
+	savedAt: string;
 	/** When the content was unpublished, if that was the next thing that happened to it after this version */
 	unpublishedAt?: string;
 };
+
+/**
+ * A version that XP lists, and that has never been the published one.
+ *
+ * - `never-public`: the version was scheduled, and the content was unpublished, or its next version was published,
+ *   before the time it was scheduled for.
+ * - `not-public-yet`: the version is scheduled for a time that has not come.
+ *
+ * Its `publishedAt` is the time it was scheduled for.
+ *
+ * @example
+ * A version that was saved on Monday 2 November 2026 and scheduled for the Friday, of content that was unpublished on
+ * the Wednesday:
+ *
+ * `{ id: '0a1b2c', contentId: 'baf59cae-6de9-48fb-b8fb-4d873a275112', locale: 'no', publishedAt: '2026-11-06T07:00:00.000Z', savedAt: '2026-11-02T15:07:37.045Z', unpublishedAt: '2026-11-04T09:00:00.000Z', reason: 'never-public' }`
+ */
+export type NotPublicVersion = XpVersion & { reason: 'never-public' | 'not-public-yet' };
 
 /** What XP answers for one piece of content, or for one version of it. */
 export type XpContent = {
@@ -77,8 +107,10 @@ export type XpContent = {
 	raw: Record<string, unknown>;
 	/** What the frontend renders the page from. Missing for content that can't be rendered as a page. */
 	renderProps?: Record<string, unknown>;
-	/** The published versions of the content, oldest first */
+	/** The versions of the content that have been the published one, oldest first */
 	versions: XpVersion[];
+	/** The versions that XP lists, and that have never been the published one, oldest first */
+	notPublic: NotPublicVersion[];
 	/** Where the site served this version, such as `/aap` or `/aap/en`. Missing for content that is not a page. */
 	publicPath?: string;
 };
@@ -98,6 +130,10 @@ export type XpClient = {
 	 * Fetches content. Without `version`, XP answers with the version that is published now, or the last one that was.
 	 * With `version`, it answers with that version, and with everything the version uses (fragments, global values
 	 * and so on) as it was at `version.time`.
+	 *
+	 * XP makes the render props for a time from the version of the content that was the last one saved at that time.
+	 * They are the render props of the version that was asked for only when `version.time` is before the time the next
+	 * version of the content was saved.
 	 *
 	 * @returns Undefined if XP has no such content or no such version
 	 */
@@ -136,6 +172,10 @@ const contentSchema = z.object({
 			locale: z.string().optional(),
 			timestamp: z.string(),
 			unpublishedTime: z.string().optional(),
+			// XP sends the `publish.from` of the version as `publishFromTime`, and the time of its commit as
+			// `committedTime`. XP on a branch without `withCommittedTime()` sends no `committedTime`.
+			publishFromTime: z.string().nullish(),
+			committedTime: z.string().nullish(),
 		})
 	),
 	publicPath: z.string().optional(),
@@ -162,6 +202,88 @@ const toArchiveTime = (time: string, what: string): string => {
 //
 // `toXpTime('2026-11-03T15:07:37.045Z')` → `'2026-11-03T15:07:37Z'`
 const toXpTime = (time: string): string => `${time.slice(0, 19)}Z`;
+
+// One version as XP lists it, with its times in the form the archive writes every time in
+type ListedVersion = {
+	id: string;
+	contentId: string;
+	locale: string;
+	savedAt: string;
+	// The time of the commit of the version. A publish makes a commit for the versions that it pushes to master.
+	committedAt?: string;
+	// The `publish.from` of the version
+	publishFrom?: string;
+	unpublishedAt?: string;
+};
+
+// Returns the earlier of two times. A time that is missing counts as later than any time.
+//
+// `earlierOf('2026-03-01T00:00:00.000Z', undefined)` → `'2026-03-01T00:00:00.000Z'`
+const earlierOf = (a: string | undefined, b: string | undefined) =>
+	a !== undefined && (b === undefined || a < b) ? a : b;
+
+// Sorts the versions that XP lists by the time they were saved, and splits them into the versions that have been the
+// published one, each with the time it became that, and the versions that have not.
+//
+// XP has three times for a version: the time it was saved, the time of the commit that pushed it to master, and its
+// `publish.from`. Content that is online gets no new version when an edit of it is published: the version that was
+// saved is pushed as it is, which can be days later. Content that is scheduled is pushed when it is scheduled, and the
+// site serves it from its `publish.from`. A version therefore became the published one at the later of the time it was
+// pushed and its `publish.from`.
+//
+// Saved Monday 14:00, committed Tuesday 09:00, `publish.from` in January   → published Tuesday 09:00
+// Saved Monday 14:00, committed Monday 14:00, `publish.from` Friday 08:00  → published Friday 08:00
+// The second one, when the content was unpublished on the Wednesday        → `never-public`
+// The second one, when it is Wednesday now                                 → `not-public-yet`
+// Saved Monday 14:00, and XP sent no time of a commit                      → published Monday 14:00
+//
+// The time of a commit is used only when it can be the time the version was published: after the version was saved,
+// before the next version was saved, and before the content was unpublished. A publish pushes the version that was
+// saved last, so a version was not published after the next one was saved. XP gives a version the id of a later
+// commit when the version is committed again, and such a commit is not the publish of the version. For a commit that
+// is not used, and for a version without one, the version counts as pushed when it was saved.
+//
+// A version was never public when the content was unpublished, or the next version was pushed, at or before the time
+// the version would have become the published one.
+const datedVersions = (listed: ListedVersion[], now: string): Pick<XpContent, 'versions' | 'notPublic'> => {
+	// XP lists the newest version first
+	const sorted = listed.toSorted((a, b) => a.savedAt.localeCompare(b.savedAt));
+
+	// Each version with the time it was pushed to master, and the time the content was unpublished after it
+	const pushes = sorted.map((listedVersion, index) => {
+		const { savedAt, committedAt, unpublishedAt } = listedVersion;
+		// An unpublishing that XP dates at or before the time the version was saved is not an unpublishing of it
+		const unpublishedAfterSave = unpublishedAt !== undefined && unpublishedAt > savedAt ? unpublishedAt : undefined;
+		const savedNextOrUnpublishedAt = earlierOf(sorted[index + 1]?.savedAt, unpublishedAfterSave);
+		const isPublishOfVersion =
+			committedAt !== undefined &&
+			committedAt > savedAt &&
+			(savedNextOrUnpublishedAt === undefined || committedAt < savedNextOrUnpublishedAt);
+		return { listedVersion, pushedAt: isPublishOfVersion ? committedAt : savedAt, unpublishedAfterSave };
+	});
+
+	const versions: XpVersion[] = [];
+	const notPublic: NotPublicVersion[] = [];
+	for (const [index, { listedVersion, pushedAt, unpublishedAfterSave }] of pushes.entries()) {
+		const { id, contentId, locale, savedAt, publishFrom, unpublishedAt } = listedVersion;
+		const publishedAt = publishFrom !== undefined && publishFrom > pushedAt ? publishFrom : pushedAt;
+		// When the version stopped being the one in master
+		const replacedAt = earlierOf(unpublishedAfterSave, pushes[index + 1]?.pushedAt);
+		const version: XpVersion = {
+			id,
+			contentId,
+			locale,
+			publishedAt,
+			savedAt,
+			...(unpublishedAt === undefined ? {} : { unpublishedAt }),
+		};
+
+		if (replacedAt !== undefined && publishedAt >= replacedAt) notPublic.push({ ...version, reason: 'never-public' });
+		else if (publishedAt > now) notPublic.push({ ...version, reason: 'not-public-yet' });
+		else versions.push(version);
+	}
+	return { versions, notPublic };
+};
 
 // Returns the render props with the `valueItems` of the raw content, when the render props have an empty list of
 // them. Returns the render props unchanged otherwise.
@@ -227,6 +349,13 @@ const reasonIn = async (response: Response): Promise<string> => {
  * Every time that the client returns is written as the archive writes it, with three decimals. A time that is sent to
  * XP is written in whole seconds, because XP reads no more of it.
  *
+ * `content()` returns the versions of the content in two lists. `versions` has the ones that have been the published
+ * one, each with the time it became that as `publishedAt`: the time of the commit that published it, or its
+ * `publish.from` when that is later. A version that was saved on a Monday and published on the Tuesday has the Tuesday,
+ * and a version that was scheduled for a Friday has the Friday. `notPublic` has the versions that XP lists and that
+ * were never the published one: a version that was scheduled, of content that was unpublished or changed before that
+ * time, and a version that is scheduled for a time after `now`.
+ *
  * @example
  * ```ts
  * const xp = createXpClient({
@@ -236,9 +365,12 @@ const reasonIn = async (response: Response): Promise<string> => {
  * });
  *
  * const current = await xp.content('baf59cae-6de9-48fb-b8fb-4d873a275112', 'no');
+ * // XP lists two versions. The second was saved on 2 November 2026, and the commit that published it is from the day
+ * // after.
  * current?.versions;
- * // [{ id: '7d1e', contentId: 'baf59cae-…', locale: 'no', time: '2024-03-01T12:00:00.000Z' },
- * //  { id: '0a1b', contentId: 'baf59cae-…', locale: 'no', time: '2026-11-03T15:07:37.045Z' }]
+ * // [{ id: '7d1e', contentId: 'baf59cae-…', locale: 'no', publishedAt: '2024-03-01T12:00:00.000Z', savedAt: '2024-03-01T12:00:00.000Z' },
+ * //  { id: '0a1b', contentId: 'baf59cae-…', locale: 'no', publishedAt: '2026-11-03T08:00:00.000Z', savedAt: '2026-11-02T15:07:37.045Z' }]
+ * current?.notPublic; // []
  *
  * // The first version, with its fragments and global values as they were on 1 June 2024
  * const version = await xp.content('baf59cae-…', 'no', { id: '7d1e', time: '2024-06-01T00:00:00.000Z' });
@@ -255,6 +387,7 @@ export const createXpClient = ({
 	timeout = 60_000,
 	retries = 2,
 	retryDelay = 1000,
+	now = () => new Date(),
 }: XpClientOptions): XpClient => {
 	// Runs one request, with the reading of its answer, until it resolves: at most `retries` more times after the
 	// first. The answer is read inside the attempt, so an answer that is cut short is asked for again.
@@ -357,24 +490,23 @@ export const createXpClient = ({
 			if (!answer.success) throw new Error(`XP answered something that isn't content for ${name}`);
 			const { contentRaw, contentRenderProps, versions, publicPath } = answer.data;
 
+			const listed = versions.map((sent) => {
+				const listedVersion: ListedVersion = {
+					id: sent.versionId,
+					contentId: sent.nodeId ?? id,
+					locale: sent.locale ?? locale,
+					savedAt: toArchiveTime(sent.timestamp, name),
+				};
+				if (sent.committedTime) listedVersion.committedAt = toArchiveTime(sent.committedTime, name);
+				if (sent.publishFromTime) listedVersion.publishFrom = toArchiveTime(sent.publishFromTime, name);
+				if (sent.unpublishedTime) listedVersion.unpublishedAt = toArchiveTime(sent.unpublishedTime, name);
+				return listedVersion;
+			});
+
 			return {
 				raw: contentRaw,
 				...(contentRenderProps ? { renderProps: withValueItems(contentRenderProps, contentRaw) } : {}),
-				versions: versions
-					.map((listed) => {
-						const listedVersion: XpVersion = {
-							id: listed.versionId,
-							contentId: listed.nodeId ?? id,
-							locale: listed.locale ?? locale,
-							time: toArchiveTime(listed.timestamp, name),
-						};
-						if (listed.unpublishedTime) {
-							listedVersion.unpublishedAt = toArchiveTime(listed.unpublishedTime, name);
-						}
-						return listedVersion;
-					})
-					// XP lists the newest version first
-					.toSorted((a, b) => a.time.localeCompare(b.time)),
+				...datedVersions(listed, now().toISOString()),
 				...(publicPath ? { publicPath } : {}),
 			};
 		},

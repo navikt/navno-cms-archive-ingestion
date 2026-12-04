@@ -27,6 +27,7 @@ const APRIL = '2026-04-01T00:00:00.000Z';
 const MAY = '2026-05-01T00:00:00.000Z';
 
 const OTHER_FRAGMENT = 'bbbbbbbb-0000-4000-8000-000000000002';
+const OTHER_VALUE = 'cccccccc-0000-4000-8000-000000000002';
 
 // A finder for a fake XP with the content that is given. The index of nodes is made from the same content, as the
 // replay makes it from XP's list.
@@ -453,6 +454,71 @@ describe('shared content that XP fails for, with skipUnreadableContent', () => {
 		]);
 		assert.equal(xp.requestsTo('content').filter(({ params }) => params.id === FRAGMENT).length, 1);
 	});
+
+	test('tells what it went on without each time a version depends on it, also when XP was asked for an earlier page', async () => {
+		const { renderTimesOf, xp } = finderFor(fragmentThatUsedAValue(), { skipUnreadableContent: true });
+		xp.fail('versionId=f2', 500);
+		const unread: unknown[] = [];
+
+		await renderTimesOf(version, (content) => unread.push(content));
+		await renderTimesOf(version, (content) => unread.push(content));
+
+		const f2 = {
+			content: `${FRAGMENT}:no`,
+			version: 'f2',
+			reason: `XP's content service answered 500 for ${FRAGMENT}:no:f2: Fake failure`,
+		};
+		assert.deepEqual(unread, [f2, f2]);
+	});
+
+	test('tells of content whose versions XP can not list without a version, and not of the content it could read', async () => {
+		const { renderTimesOf, xp } = finderFor(
+			[twoVersions(), fragment([{ id: 'o1', time: DECEMBER, html: 'A' }], OTHER_FRAGMENT)],
+			{ skipUnreadableContent: true }
+		);
+		xp.fail(`id=${FRAGMENT}`, 500);
+		const unread: unknown[] = [];
+
+		await renderTimesOf({ raw: rawWith(FRAGMENT, OTHER_FRAGMENT), locale: 'no', time: JANUARY }, (content) =>
+			unread.push(content)
+		);
+
+		assert.deepEqual(unread, [
+			{ content: `${FRAGMENT}:no`, reason: `XP's content service answered 500 for ${FRAGMENT}:no: Fake failure` },
+		]);
+	});
+
+	test('tells of content that a fragment uses, and does not tell of a version from a time the page did not use it', async () => {
+		const { renderTimesOf, xp } = finderFor(fragmentThatUsedAValue(), { skipUnreadableContent: true });
+		xp.fail(`id=${GLOBAL_VALUE}`, 500);
+		// The version of the fragment from December was the published one in January. XP can not return it.
+		xp.fail('versionId=f1', 500);
+		const unreadInJanuary: unknown[] = [];
+		const unreadInMay: unknown[] = [];
+
+		// A version of the page from 1 January, and one from 1 May, when the fragment no longer used the global value
+		await renderTimesOf(version, (content) => unreadInJanuary.push(content));
+		await renderTimesOf({ ...version, time: MAY }, (content) => unreadInMay.push(content));
+
+		assert.deepEqual(
+			unreadInJanuary.map((content) => {
+				const { reason: _, ...what } = content as { reason: string };
+				return what;
+			}),
+			[{ content: `${FRAGMENT}:no`, version: 'f1' }, { content: `${GLOBAL_VALUE}:no` }]
+		);
+		assert.deepEqual(unreadInMay, []);
+	});
+
+	test('tells nothing, and rejects, without skipUnreadableContent', async () => {
+		const { renderTimesOf, xp } = finderFor(fragmentThatUsedAValue());
+		xp.fail('versionId=f2', 500);
+		const unread: unknown[] = [];
+
+		await assert.rejects(renderTimesOf(version, (content) => unread.push(content)));
+
+		assert.deepEqual(unread, []);
+	});
 });
 
 describe('what is asked of XP', () => {
@@ -504,5 +570,134 @@ describe('what is asked of XP', () => {
 		xp.fail(`id=${FRAGMENT}`, 404);
 
 		assert.deepEqual(await renderTimesOf({ raw: rawWith(FRAGMENT), locale: 'no', time: JANUARY }), [JANUARY]);
+	});
+});
+
+describe('shared content that was published later than it was saved', () => {
+	test('changed at the time its version was published, and not at the time the version was saved', async () => {
+		const { renderTimesOf } = finderFor([
+			fragment([
+				{ id: 'f1', time: DECEMBER, html: 'A' },
+				// Saved on 1 February, and published on 10 February
+				{ id: 'f2', time: FEBRUARY, committedTime: '2026-02-10T00:00:00Z', html: 'B' },
+			]),
+		]);
+
+		assert.deepEqual(await renderTimesOf({ raw: rawWith(FRAGMENT), locale: 'no', time: JANUARY, until: MARCH }), [
+			JANUARY,
+			'2026-02-10T00:00:00.000Z',
+		]);
+	});
+
+	test('changed while a version of the page was the published one, when its version was saved before that time and published in it', async () => {
+		const { renderTimesOf } = finderFor([
+			fragment([
+				{ id: 'f1', time: '2025-11-01T00:00:00Z', html: 'A' },
+				// Saved on 1 December, and published on 10 January
+				{ id: 'f2', time: DECEMBER, committedTime: '2026-01-10T00:00:00Z', html: 'B' },
+			]),
+		]);
+
+		// The version of the page is from 1 January
+		assert.deepEqual(await renderTimesOf({ raw: rawWith(FRAGMENT), locale: 'no', time: JANUARY, until: MARCH }), [
+			JANUARY,
+			'2026-01-10T00:00:00.000Z',
+		]);
+	});
+
+	test('changed at the time its version was scheduled for', async () => {
+		const { renderTimesOf } = finderFor([
+			fragment([
+				{ id: 'f1', time: DECEMBER, html: 'A' },
+				// Scheduled on 1 February, for 20 February
+				{ id: 'f2', time: FEBRUARY, publishFrom: '2026-02-20T00:00:00Z', html: 'B' },
+			]),
+		]);
+
+		assert.deepEqual(await renderTimesOf({ raw: rawWith(FRAGMENT), locale: 'no', time: JANUARY, until: MARCH }), [
+			JANUARY,
+			'2026-02-20T00:00:00.000Z',
+		]);
+	});
+
+	test('did not change at a version that was never public', async () => {
+		const { renderTimesOf } = finderFor([
+			fragment([
+				{ id: 'f1', time: DECEMBER, html: 'A' },
+				// Scheduled on 1 February for 1 April, and unpublished on 1 March
+				{ id: 'f2', time: FEBRUARY, publishFrom: APRIL, unpublishedTime: MARCH, html: 'B' },
+			]),
+		]);
+
+		assert.deepEqual(await renderTimesOf({ raw: rawWith(FRAGMENT), locale: 'no', time: JANUARY }), [JANUARY]);
+	});
+
+	test('has the time its version was published in the warning for a version that XP can not return', async () => {
+		const { renderTimesOf, xp, lines } = finderFor(
+			[
+				fragment([
+					{ id: 'f1', time: DECEMBER, html: 'A' },
+					// Saved on 1 February, and published on 10 February
+					{ id: 'f2', time: FEBRUARY, committedTime: '2026-02-10T00:00:00Z', html: 'B' },
+					{ id: 'f3', time: APRIL, html: 'C' },
+				]),
+			],
+			{ skipUnreadableContent: true }
+		);
+		xp.fail('versionId=f2', 500);
+
+		await renderTimesOf({ raw: rawWith(FRAGMENT), locale: 'no', time: JANUARY });
+
+		assert.deepEqual(
+			lines.map(({ details }) => details),
+			[
+				[
+					{
+						content: `${FRAGMENT}:no`,
+						version: 'f2',
+						versionTime: '2026-02-10T00:00:00.000Z',
+						reason: `XP's content service answered 500 for ${FRAGMENT}:no:f2: Fake failure`,
+					},
+				],
+			]
+		);
+	});
+
+	test('is followed for what each version uses from the time that version was published until the next one was', async () => {
+		const { renderTimesOf } = finderFor([
+			fragment([
+				{ id: 'f1', time: DECEMBER, html: `Satsen er {${GLOBAL_VALUE}}` },
+				// Saved on 1 February, and published on 1 March. It uses another global value.
+				{ id: 'f2', time: FEBRUARY, committedTime: MARCH, html: `Satsen er {${OTHER_VALUE}}` },
+			]),
+			{
+				id: GLOBAL_VALUE,
+				type: 'no.nav.navno:global-value-set',
+				versions: [
+					{ id: 'g1', time: DECEMBER, html: '600' },
+					// The first version of the fragment was still the published one
+					{ id: 'g2', time: '2026-02-10T00:00:00Z', html: '650' },
+					// The second version of the fragment was the published one, and it doesn't use this value
+					{ id: 'g3', time: '2026-03-10T00:00:00Z', html: '700' },
+				],
+			},
+			{
+				id: OTHER_VALUE,
+				type: 'no.nav.navno:global-value-set',
+				versions: [
+					{ id: 'h1', time: DECEMBER, html: '1' },
+					// The second version of the fragment was saved, and not published yet
+					{ id: 'h2', time: '2026-02-20T00:00:00Z', html: '2' },
+					{ id: 'h3', time: '2026-03-20T00:00:00Z', html: '3' },
+				],
+			},
+		]);
+
+		assert.deepEqual(await renderTimesOf({ raw: rawWith(FRAGMENT), locale: 'no', time: JANUARY }), [
+			JANUARY,
+			'2026-02-10T00:00:00.000Z',
+			MARCH,
+			'2026-03-20T00:00:00.000Z',
+		]);
 	});
 });
