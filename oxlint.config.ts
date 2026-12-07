@@ -11,7 +11,7 @@ export default defineConfig({
 		'typescript/no-unsafe-type-assertion': 'off',
 		// Enonic XP names the fields it adds to content with a leading underscore. OpenSearch answers with a document
 		// in `_source`.
-		'no-underscore-dangle': ['error', { allow: ['_id', '_path', '_versionKey', '_source'] }],
+		'no-underscore-dangle': ['error', { allow: ['_id', '_path', '_versionKey', '_ts', '_source'] }],
 	},
 	ignorePatterns: ['captures', 'test/fixtures'],
 });

@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { describe, test } from 'node:test';
 import { indexNodes } from '../../src/replay/nodeIndex.ts';
 import { attachmentOf, createVersionedFileFetcher } from '../../src/replay/versionedFiles.ts';
-import { createXpClient } from '../../src/replay/xpClient.ts';
+import { createXpClient, type XpClient, type XpContent } from '../../src/replay/xpClient.ts';
 import { fakeXp, FILE, linkTo, RENDER, SECRET, XP, type FakeContent } from './fakeXp.ts';
 
 const JANUARY = '2026-01-01T00:00:00.000Z';
@@ -37,6 +37,19 @@ const fetcherFor = (contents: FakeContent[]) => {
 	);
 	return { xp, fetchFileAsOf: createVersionedFileFetcher({ xp: client, nodes }) };
 };
+
+// An XP client that answers `content` with `content` for any file, and `attachment` with the bytes `Tall`. It records
+// the version id of each request to `attachment` in `attachmentRequests`.
+const stubXp = (content: XpContent, attachmentRequests: string[] = []): XpClient => ({
+	locales: async () => ['no'],
+	listNodes: async () => [],
+	content: async () => content,
+	attachment: async (_id, _locale, versionId) => {
+		attachmentRequests.push(versionId);
+		return { bytes: new Uint8Array(Buffer.from('Tall')) };
+	},
+	render: async () => '',
+});
 
 describe('attachmentOf', () => {
 	test('reads the content id and the fingerprint from the URL of an attachment, with inline or download', () => {
@@ -201,13 +214,189 @@ describe('fetching a file as it was at a time', () => {
 		});
 	});
 
-	test('rejects when XP lists no version of the file', async () => {
+	test('rejects when XP has no content with the id of the file, after asking twice', async () => {
 		const { fetchFileAsOf, xp } = fetcherFor([]);
 
 		await assert.rejects(fetchFileAsOf('no', MARCH)(linkTo(FILE, 'Tall fra januar')), {
-			message: 'XP lists no version of the file',
+			message: 'XP has no content with the id of the file: it answered 404, also when it was asked again',
+		});
+		assert.equal(xp.requestsTo('content').length, 2);
+		assert.equal(xp.requestsTo('attachment').length, 0);
+	});
+
+	test('rejects when XP lists no version of the file, and says so', async () => {
+		const fetchFileAsOf = createVersionedFileFetcher({
+			xp: stubXp({ raw: { _id: FILE }, versions: [], notPublic: [] }),
+			nodes: indexNodes([], 'no'),
+		});
+
+		await assert.rejects(fetchFileAsOf('no', MARCH)(linkTo(FILE, 'Tall fra januar')), {
+			message: 'XP lists no version of the file, also when it was asked again',
+		});
+	});
+
+	test('rejects when every version that XP lists of the file was never public, and says how many it lists', async () => {
+		const { fetchFileAsOf, xp } = fetcherFor([
+			{
+				...spreadsheet(),
+				// Scheduled on 1 January for 1 April, and unpublished on 1 March
+				versions: [
+					{
+						id: 'm1',
+						time: JANUARY,
+						publishFrom: '2026-04-01T00:00:00Z',
+						unpublishedTime: MARCH,
+						bytes: 'Tall som aldri ble publisert',
+					},
+				],
+			},
+		]);
+
+		await assert.rejects(fetchFileAsOf('no', FEBRUARY)(linkTo(FILE, 'Tall som aldri ble publisert')), {
+			message:
+				'XP lists no version of the file that was published, also when it was asked again. It lists versions that never were: 1.',
 		});
 		assert.equal(xp.requestsTo('attachment').length, 0);
+	});
+
+	// Found by the replay of 2026-12-04 in dev. XP answered 404 or listed no version for 25 files that it listed versions
+	// of on 2026-12-07, and the answer was kept, so each of them was missing for every page after it in the run.
+	test('asks XP again when it answers 404 for a file, and fetches the file', async () => {
+		const { fetchFileAsOf, xp } = fetcherFor([spreadsheet()]);
+		xp.fail(`content?id=${FILE}`, 404, 1);
+
+		const file = await fetchFileAsOf('no', FEBRUARY)(linkTo(FILE, 'Tall fra januar'));
+
+		assert.equal(Buffer.from(file.bytes).toString(), 'Tall fra januar');
+		assert.equal(xp.requestsTo('content').length, 2);
+	});
+
+	test('does not keep an answer without versions for the next page', async () => {
+		const { fetchFileAsOf, xp } = fetcherFor([spreadsheet()]);
+		xp.fail(`content?id=${FILE}`, 404, 3);
+
+		await assert.rejects(fetchFileAsOf('no', FEBRUARY)(linkTo(FILE, 'Tall fra januar')));
+		// XP is asked twice again, and answers the second time
+		const file = await fetchFileAsOf('no', MARCH)(linkTo(FILE, 'Tall fra mars'));
+
+		assert.equal(Buffer.from(file.bytes).toString(), 'Tall fra mars');
+		assert.equal(xp.requestsTo('content').length, 4);
+	});
+
+	test('keeps the versions that XP lists when it is asked again, for the next page', async () => {
+		const { fetchFileAsOf, xp } = fetcherFor([spreadsheet()]);
+		xp.fail(`content?id=${FILE}`, 404, 1);
+
+		await fetchFileAsOf('no', FEBRUARY)(linkTo(FILE, 'Tall fra januar'));
+		await fetchFileAsOf('no', MARCH)(linkTo(FILE, 'Tall fra mars'));
+
+		assert.equal(xp.requestsTo('content').length, 2);
+	});
+
+	// Found by the replay of 2026-12-04 in dev. Six spreadsheets of the statistics of February 2026 were scheduled,
+	// unpublished before that time, and published again minutes later as they were. XP listed only the version that
+	// was scheduled.
+	test('fetches the version that is published now when XP leaves it out of its list', async () => {
+		const { fetchFileAsOf, xp } = fetcherFor([
+			{
+				...spreadsheet(),
+				versions: [
+					// Scheduled on 1 January for 1 April, and unpublished on 1 February
+					{
+						id: 'm1',
+						time: JANUARY,
+						publishFrom: '2026-04-01T00:00:00Z',
+						unpublishedTime: FEBRUARY,
+						bytes: 'Tall fra januar',
+					},
+					// Published again on 1 March as it was
+					{ id: 'm2', time: MARCH, unlisted: true, bytes: 'Tall fra januar' },
+				],
+			},
+		]);
+
+		// A page from before the file was published again links to it
+		const file = await fetchFileAsOf('no', FEBRUARY)(linkTo(FILE, 'Tall fra januar'));
+
+		assert.equal(Buffer.from(file.bytes).toString(), 'Tall fra januar');
+		assert.deepEqual(
+			xp.requestsTo('attachment').map(({ params }) => params.versionId),
+			['m2']
+		);
+	});
+
+	test('picks the version that is published now by the time it was saved, as it picks the versions that XP lists', async () => {
+		const attachmentRequests: string[] = [];
+		const fetchFileAsOf = createVersionedFileFetcher({
+			xp: stubXp(
+				{
+					// Saved on 1 March, and published on 1 May
+					raw: {
+						_id: FILE,
+						_versionKey: 'm2',
+						_ts: '2026-03-01T00:00:00.123456789Z',
+						publish: { from: '2026-05-01T00:00:00Z' },
+					},
+					versions: [
+						{
+							id: 'm3',
+							contentId: FILE,
+							locale: 'no',
+							savedAt: '2026-04-01T00:00:00.000Z',
+							publishedAt: '2026-04-01T00:00:00.000Z',
+						},
+					],
+					notPublic: [],
+				},
+				attachmentRequests
+			),
+			nodes: indexNodes([], 'no'),
+		});
+
+		// After it was saved, and before it was published
+		await fetchFileAsOf('no', '2026-03-15T00:00:00.000Z')(linkTo(FILE, 'Tall'));
+		// Before every version: the oldest, which is the one that was saved first
+		await fetchFileAsOf('no', FEBRUARY)(linkTo(FILE, 'Tall'));
+		// After the version that XP lists was saved
+		await fetchFileAsOf('no', '2026-04-15T00:00:00.000Z')(linkTo(FILE, 'Tall'));
+
+		assert.deepEqual(attachmentRequests, ['m2', 'm2', 'm3']);
+		// The time it was saved is written as the archive writes every time
+		await assert.rejects(fetchFileAsOf('no', '2026-03-15T00:00:00.000Z')(linkTo(FILE, 'Annet')), {
+			message: `The link has the fingerprint ${sha1('Annet')}, and the version of the file from 2026-03-01T00:00:00.123Z has ${sha1('Tall')}`,
+		});
+	});
+
+	test('adds no version from the raw content without a publish.from, or when XP lists it', async () => {
+		const withoutPublishFrom = createVersionedFileFetcher({
+			xp: stubXp({ raw: { _id: FILE, _versionKey: 'm2', _ts: MARCH }, versions: [], notPublic: [] }),
+			nodes: indexNodes([], 'no'),
+		});
+		await assert.rejects(withoutPublishFrom('no', MARCH)(linkTo(FILE, 'Tall')), {
+			message: 'XP lists no version of the file, also when it was asked again',
+		});
+
+		// The version is listed as never public, and is not added as published
+		const neverPublic = {
+			id: 'm2',
+			contentId: FILE,
+			locale: 'no',
+			savedAt: MARCH,
+			publishedAt: '2026-04-01T00:00:00.000Z',
+			reason: 'never-public' as const,
+		};
+		const listedAsNeverPublic = createVersionedFileFetcher({
+			xp: stubXp({
+				raw: { _id: FILE, _versionKey: 'm2', _ts: MARCH, publish: { from: '2026-04-01T00:00:00Z' } },
+				versions: [],
+				notPublic: [neverPublic],
+			}),
+			nodes: indexNodes([], 'no'),
+		});
+		await assert.rejects(listedAsNeverPublic('no', MARCH)(linkTo(FILE, 'Tall')), {
+			message:
+				'XP lists no version of the file that was published, also when it was asked again. It lists versions that never were: 1.',
+		});
 	});
 
 	test('rejects for a URL that is not an attachment in XP, without asking XP', async () => {

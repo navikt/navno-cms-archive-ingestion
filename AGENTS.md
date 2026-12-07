@@ -492,10 +492,10 @@ examples has the URL `https://www.nav.no/side`. The parser resolves every `href`
 The replay stores the past in the archive. For every page that is published in XP now, it goes through the versions
 that XP has of the page, oldest first, and stores a snapshot for each time the page changed. `pnpm replay` runs it.
 
-It has been run against XP four times, all on 2026-12-01, each time for three pages in dev, into a directory. The replay
-has not been run into OpenSearch and the bucket, and not over every page. In those four runs, a version had the time it
-was saved. The rules about the time a version was published are from 2026-12-03. They have run against the fake XP of
-the tests only: XP in dev sent no time of a commit when they were written.
+It has been run against XP five times. The first four were on 2026-12-01, each time for three pages in dev, into a
+directory. The fifth was a full run on 2026-12-04, of every page in dev, into the test archive in OpenSearch and a
+bucket. In the first four runs, a version had the time it was saved. The rules about the time a version was published
+are from 2026-12-03, and the fifth run had them.
 
 - The first run stored 12 snapshots, each one a change to the text or the images of its page. It showed two bugs: an
   office page was not rendered when its editorial page changed, and the parser didn't read a layer in the URL of an
@@ -518,6 +518,16 @@ the tests only: XP in dev sent no time of a commit when they were written.
   the parser. XP answered 500 for five requests: four versions of three forms, and one version of /aap itself, which
   has no snapshot. The log of that run has the wrong time on those five lines, which is fixed since: see the rule about
   the details of a log line.
+- The fifth run was the Naisjob, with `REPLAY_SKIP_FAILED_RENDERS=true` and eight pages at a time. It went through all
+  15 063 pages that XP in dev lists, in 12 hours and 27 minutes, and ended with `failed: 0` and `notStarted: 0`: 60 994
+  versions, 106 213 renders, 71 249 snapshots, and 23 684 files stored and 2 188 missing. Its audit has 628 `left-out`
+  lines. 184 are `next-version-saved`, 58 `never-public` and 6 `not-a-page`. XP answered 500 for 20 versions, 1 render
+  and 1 piece of shared content, and the frontend answered 500 for 6 renders. 352 are files. Most of them link to a file
+  with the fingerprint that the file has now (see "Assumptions about the frontend and XP"), or to a file that is gone
+  from XP. For 31 files that the site serves, the run got no version from XP. 6 of them were published again without a
+  change, and XP listed versions of the other 25 when it was asked again on 2026-12-07. After that run, the replay asks
+  XP once more for a file that it gets no version of, and fetches the version of a file that is published now when XP
+  leaves it out of its list.
 
 - **The replay runs once, on an empty archive, before the app is started.** The snapshots of a page are numbered in the
   order they are stored, and the live ingester compares a page with its latest snapshot. The past therefore has to be
@@ -612,6 +622,21 @@ the tests only: XP in dev sent no time of a commit when they were written.
   counted in `filesMissing`. The id of a stored file is made from the fingerprint, and the live ingester takes a file
   with that id as stored, so other bytes under that id would never be corrected. A file that is not an attachment in XP
   is listed in the snapshot and not stored.
+- **The version of a file that is published now is fetched, also when XP doesn't list it.** XP leaves a version out of
+  its list when it has the same `modifiedTime` as the version before it, and a file that was unpublished and then
+  published again as it was gets such a version. Without `versionId`, XP answers with the version that is published
+  now as the raw content, with its id as `_versionKey` and the time it was saved as `_ts`. When the raw content has a
+  `publish.from` and XP doesn't list that version, the replay adds it, and picks it by the time it was saved, as any
+  other version. Example from the fifth run: a spreadsheet was scheduled on 2026-02-04 at 06:36 for the next morning,
+  unpublished at 09:42:46, and published again at 09:42:55. XP listed only the version from 06:36, which was never
+  public, and the file was not stored for the pages that link to it.
+- **XP is asked for the versions of a file twice before the file counts as missing.** When XP answers 404, or lists no
+  version that was published, the replay asks once more. That answer is not kept for the next page or the next render,
+  which ask again. A list with a published version is kept for the rest of the run. In the fifth run, XP answered so for
+  25 files that it listed versions of when it was asked again three days later, and the answer was kept: each of those
+  files was missing for every page after it in the run. The cause in XP is not known. The `detail` in the audit tells
+  the cases apart: `XP has no content with the id of the file`, `XP lists no version of the file`, or `XP lists no
+  version of the file that was published`, with the number of versions that never were.
 - **A page that was unpublished gets a `gone` snapshot at that time.** XP gives the time with the version that was the
   published one until then, as `unpublishedTime`.
 - **Content that is not localized in the layer of a page is read from the default layer.** XP lists content only in the
@@ -694,7 +719,8 @@ What the replay doesn't do:
   `modifiedTime` as the version before it. A page that was unpublished, and then published again as it was, gets a
   `gone` snapshot, and nothing for the time it was published again. The live ingester stores a snapshot when it
   captures the page. XP's main branch lists such a version since navikt/nav-enonicxp#2693, when the page was unpublished
-  before it. The branches that the replay needs don't have that change.
+  before it. The branches that the replay needs don't have that change. A file that was published again without a
+  change is fetched: see the rule about the version of a file that is published now.
 - **The time a version was published, from an XP that doesn't send it.** The time is the `committedTime` of a version,
   which XP sends from the change of 2026-12-03 in nav-enonicxp (`withCommittedTime()`). From an XP without that change,
   a version that was saved on a Monday and published on the Tuesday gets the Monday. A version that was scheduled gets
@@ -720,8 +746,8 @@ out, with the reason. The audit is the record of what was not stored in the arch
 was left out was a warning in the log and a number in a total. The log is not stored with the archive, and Nais's
 documentation gives no period that it is kept for.
 
-The audit was written on 2026-12-03. It has been stored by runs against the fake XP of the tests only: no run against
-XP has stored one, and its index has not been made in a real OpenSearch.
+The audit was written on 2026-12-03. The fifth run of the replay, on 2026-12-04, stored the first audit against XP, in
+the index `replay-test-ingestion-replay-audit-v1`: 15 693 lines.
 
 - **Everything that a run leaves out gets a line, and so does every page that the run is done with.** A `left-out`
   line has what was left out (`what`), why (`reason`) and the page. When it is about one version of the page, it also
@@ -817,10 +843,10 @@ of a Naisjob in nais/liberator, and its variables against `parseReplayConfig()`.
   `REPLAY_LOCALES`. It sets `REPLAY_SKIP_FAILED_RENDERS=true`, because XP answers 500 for some versions every time, and
   `REPLAY_CONCURRENCY=8`, which is not measured. Until then a run replayed 20 pages, because every deploy starts a run.
   Every deploy now starts a full run. A run goes on after the snapshots that the archive has, so a second run stores
-  nothing twice. It asks XP for every page again. For a short run, set `REPLAY_MAX_PAGES` in `.nais/replay.yml`. No full
-  run had been done when this was written: the time it takes, the disk it needs in OpenSearch, and what it does to XP in
-  dev were not known. The log has a `Page replayed` line for each page, with the number of the page and the number of
-  pages, and `GET /_cat/allocation?v` shows the disk that OpenSearch has left.
+  nothing twice. It asks XP for every page again. For a short run, set `REPLAY_MAX_PAGES` in `.nais/replay.yml`. The
+  first full run, on 2026-12-04, took 12 hours and 27 minutes for 15 063 pages. The disk it took in OpenSearch, and
+  what it did to XP in dev, were not measured. The log has a `Page replayed` line for each page, with the number of the
+  page and the number of pages, and `GET /_cat/allocation?v` shows the disk that OpenSearch has left.
 - **One run at a time.** Neither a deploy nor "Trigger run" waits for a run that is going. Two runs at the same time
   replay the same pages, and a page stops in one of them when the other has stored a snapshot of it first. The numbered
   snapshots keep a change from being stored twice.
@@ -1021,13 +1047,16 @@ repositories can change the behaviour, and break this app.
   attachments that had been fetched from www.nav.no into `captures/` all had the SHA-1 of their bytes as their
   fingerprint. The replay checks each file it fetches against the fingerprint in its link.
 - **XP writes the link to a file with the fingerprint that the file has now, also in an earlier version of a page.**
-  This has not been seen in a render. It follows from how nav-enonicxp resolves content as of a time: it replaces
-  `contentLib.get` and `repo.get` in its own JavaScript, and the URL of an attachment is made by XP itself, which reads
-  the file as it is now. If it is so, an earlier version of a page links to a replaced file with the id of the file as
-  it is today, and the replay doesn't store the file for that version: the bytes from that time don't match the
-  fingerprint. The two runs in dev on 2026-12-01 had no page that links to a file, so they didn't show it. A run of a
-  page that links to a file that has been replaced will. Such a file is counted in `filesMissing`, and logged with the
-  reason `The link has the fingerprint …, and the version of the file from … has …`.
+  Seen in the full run of 2026-12-04. Its audit has 254 lines for a file whose bytes from the time had another
+  fingerprint than the link. On 2026-12-07 www.dev.nav.no still served 214 of those files, and 213 of them had the
+  fingerprint in the link. For each, the version of the file from the time was older than the one that has those bytes.
+  XP returned the same bytes for each URL with a made-up fingerprint. It follows from how nav-enonicxp resolves content
+  as of a time: it replaces `contentLib.get` and `repo.get` in its own JavaScript, and the URL of an attachment is made
+  by XP itself, which reads the file as it is now. So an earlier version of a page links to a replaced file with the id
+  of the file as it is today, and the replay doesn't store the file for that version: the bytes from that time don't
+  match the fingerprint. Many of those files are statistics that are replaced every month under the same content id.
+  Such a file is counted in `filesMissing`, and logged with the reason
+  `The link has the fingerprint …, and the version of the file from … has …`.
 - **XP has content from before December 2019 with versions from the evening of 2019-12-01, and a file can have its
   version from after the page that links to it.** Seen for one page on 2026-12-01: an article that was made on
   2019-10-02 and last changed on 2019-10-17 has a single version, with the time 2019-12-01T19:46:03.057Z. XP had no
@@ -1043,6 +1072,17 @@ repositories can change the behaviour, and break this app.
   `c74d032e-9935-4d4e-aea8-a53b3f7f372a` of /aap itself. The first form was made on 2023-04-18, and one of its two
   versions is from 2023-04-26. The cause is not known: XP answered with the error page of the site. The service makes
   the render props of the version it is asked for, also when the replay only reads the raw content.
+- **XP's `content` service in dev can answer 404, or list no version, for a file that it has versions of.** In the full
+  run of 2026-12-04 it did so for 25 files that it listed versions of on 2026-12-07, and in a run of one page on
+  2026-12-07 for another file. Asked 20 times in a row for that file,
+  it listed its versions each time. The cause is not known. The service finds the content with `repo.get()` and its
+  versions with `repo.findVersions()` (`getContentForExternalArchive()` and `getNodeVersions()` in nav-enonicxp), and
+  keeps nothing between requests.
+- **The frontend's `/render-from-props` answers 500 for the render props of some old versions.** In the full run of
+  2026-12-04 it did so for 6 renders of 5 pages, three times each. Its log has a `TypeError` for each, from a field that
+  the props of that version lack: `Cannot destructure property 'illustration' of 'b.data'` for /kontaktoss as of
+  2022-06-17, `reading 'provider_audience'` for a page in nynorsk as of 2023-09-16, and `reading '_path'` for the
+  others.
 - **The site gets the props of a page from XP's `sitecontent` service, and the replay gets them from `content`.**
   `sitecontent` changes the props in four ways that `content` doesn't (`sitecontentContentResponse()` in nav-enonicxp).
   It writes `Nav` for `NAV` in every text. It sets `modifiedTime` to the latest of the page and the fragments on it. It
@@ -1203,6 +1243,11 @@ snapshots that were made with the old rule can therefore be made again with the 
   failed before the bug was fixed. Those tests follow the comment `Found by a review of the first version` in the test
   files. What the bugs have in common is more useful than the tests: the first tests only tried one page at a time, at
   one URL, with one element in each title.
+- The full run against XP, on 2026-12-04, was the first over every page. It found that a file was missing for every
+  page after the one that XP answered 404 or no version for, and that a file that was published again without a change
+  was never stored. The tests for what was changed follow the comment `Found by the replay of 2026-12-04 in dev`. On
+  2026-12-07, 13 behaviours were removed from what was changed in `versionedFiles.ts`, one at a time, and a test failed
+  for each. The fake XP lists every version, and answers every request for a file, until a test tells it otherwise.
 - The fourth run against XP, on 2026-12-01, showed a bug in what the replay logs, and none in what it stores: a
   detail named `time` replaced the time of the log line. No test read a log line the way the logger of the app writes
   it. The tests of the replay now log through `replayLogger()`, which throws for such a name.

@@ -45,6 +45,11 @@ export type FakeVersion = {
 	notAPage?: boolean;
 	/** True for a version that XP has a public path for and no render props */
 	withoutRenderProps?: boolean;
+	/**
+	 * True for a version that XP leaves out of its list of versions, as it does for a version that has the same
+	 * `modifiedTime` as the version before it: a file that was published again as it was, for example
+	 */
+	unlisted?: boolean;
 };
 
 /** A piece of content in the fake XP: a page, shared content such as a fragment, or a file. */
@@ -98,7 +103,10 @@ const sha1 = (text: string) => createHash('sha1').update(text).digest('hex');
  * - `content` lists the versions newest first, and returns a version with what it uses as it was at `time`. It reads
  *   times in whole seconds.
  * - `content` lists every version that it is given, also one that was never public: the fake leaves no version out
- *   for its times. A version has the `committedTime` and the `publishFromTime` that the test gave it.
+ *   for its times. A version has the `committedTime` and the `publishFromTime` that the test gave it. A version that
+ *   the test marks `unlisted` is left out of the list, and is still the raw content when it is the latest.
+ * - Without `versionId`, `content` answers with the latest version as the raw content, with the time it was saved as
+ *   `_ts` and its `publish.from`.
  * - `content` picks content for a time by the time each version was saved, and not by the time it was published. That
  *   goes for what a version uses, and for the page itself: the render props for a time are made from the version of
  *   the page that was saved last at that time, whatever version was asked for. The raw content and the public path are
@@ -206,13 +214,17 @@ export const fakeXp = (
 		const editorial = content.editorial === undefined ? undefined : contentOf(content.editorial);
 		const isLocalized = localesOf(content).includes(locale) || version.locale === locale;
 		// In a layer where the content is not localized, XP has no complete list of its versions
-		const listed = isLocalized ? content.versions : content.versions.slice(-1);
+		const listed = (isLocalized ? content.versions : content.versions.slice(-1)).filter(
+			(candidate) => !candidate.unlisted
+		);
 
 		return json({
 			contentRaw: {
 				_id: version.nodeId ?? content.id,
 				_path: `/content/www.nav.no${content.publicPath ?? `/${content.id}`}`,
 				_versionKey: version.id,
+				_ts: version.time,
+				publish: { from: version.publishFrom ?? version.time },
 				type: content.type,
 				data: { html: version.html ?? '' },
 			},
