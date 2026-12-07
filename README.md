@@ -393,6 +393,93 @@ curl -s -u "$OPEN_SEARCH_USERNAME:$OPEN_SEARCH_PASSWORD" -H 'content-type: appli
 A search returns as many lines as its `size`, and OpenSearch allows at most 10 000 in one search. A run with another
 `REPLAY_INDEX_PREFIX` has its audit in the index with that prefix, and a run without one in `ingestion-replay-audit-v1`.
 
+## Delete the archive in dev
+
+This deletes every index of an archive in dev, so that the next run starts on an empty archive. Every snapshot, page,
+file record and line of the audit in those indices is deleted, and can't be restored. There is no such command for prod
+here.
+
+Dev has two archives, both in the OpenSearch instance `cms-archive-prototype`:
+
+| Archive                   | Indices                                                                                                                                                                             | Bucket                              |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
+| The app's                 | `ingestion-pages-v1`, `ingestion-snapshots-v1`, `ingestion-files-v1`, `ingestion-state-v1`                                                                                          | `navno-cms-archive-ingestion-dev`   |
+| The replay's test archive | `replay-test-ingestion-pages-v1`, `replay-test-ingestion-snapshots-v1`, `replay-test-ingestion-files-v1`, `replay-test-ingestion-state-v1`, `replay-test-ingestion-replay-audit-v1` | `navno-cms-archive-replay-test-dev` |
+
+The commands run on a machine on naisdevice that has the `nais` CLI, `kubectl` with the context `dev-gcp`, and `jq`.
+
+1. Stop everything that writes to the indices. The app and the replay make their indices, with their fields, only when
+   they start. OpenSearch makes an index when a document is written to an index that doesn't exist, with fields that it
+   guesses from the document. A pod that writes after the indices are deleted therefore leaves an index without fields
+   such as `text.norwegian` and `version.id`, and the app doesn't correct it when it starts, because the index exists.
+   This stops the app, and the run of the replay if one is going:
+
+   ```bash
+   kubectl scale deployment navno-cms-archive-ingestion --namespace navno --context dev-gcp --replicas 0
+   kubectl delete pods --namespace navno --context dev-gcp --selector app=navno-cms-archive-replay
+   ```
+
+   A pod of the app that is stopped goes on capturing for up to 180 seconds, and a run of the replay for up to 150
+   seconds. Wait until this lists no pods:
+
+   ```bash
+   kubectl get pods --namespace navno --context dev-gcp --selector 'app in (navno-cms-archive-ingestion, navno-cms-archive-replay)'
+   ```
+
+2. Get a user in OpenSearch that can delete indices. That takes the access level `ADMIN`. The app and the job have
+   `readwrite`. The command sets the host, the port, the username and the password as variables in the shell, and the
+   commands after it have to run in the same shell:
+
+   ```bash
+   eval "$(nais opensearch credentials cms-archive-prototype --team navno --environment dev-gcp --permission ADMIN --ttl 1d)"
+   ```
+
+3. List the indices, to see what is there before anything is deleted:
+
+   ```bash
+   curl -s -u "$OPEN_SEARCH_USERNAME:$OPEN_SEARCH_PASSWORD" "https://$OPEN_SEARCH_HOST:$OPEN_SEARCH_PORT/_cat/indices/*ingestion-*?v&s=index"
+   ```
+
+4. Delete the indices of one archive. The names are written out, and not matched with `*`, so that no other index is
+   deleted. `ignore_unavailable=true` deletes the others when one of them doesn't exist. This deletes the replay's test
+   archive:
+
+   ```bash
+   curl -sS -u "$OPEN_SEARCH_USERNAME:$OPEN_SEARCH_PASSWORD" -X DELETE -w '\nHTTP %{http_code}\n' "https://$OPEN_SEARCH_HOST:$OPEN_SEARCH_PORT/replay-test-ingestion-pages-v1,replay-test-ingestion-snapshots-v1,replay-test-ingestion-files-v1,replay-test-ingestion-state-v1,replay-test-ingestion-replay-audit-v1?ignore_unavailable=true"
+   ```
+
+   This deletes the app's archive, and the audit of a run of the replay that had no `REPLAY_INDEX_PREFIX`:
+
+   ```bash
+   curl -sS -u "$OPEN_SEARCH_USERNAME:$OPEN_SEARCH_PASSWORD" -X DELETE -w '\nHTTP %{http_code}\n' "https://$OPEN_SEARCH_HOST:$OPEN_SEARCH_PORT/ingestion-pages-v1,ingestion-snapshots-v1,ingestion-files-v1,ingestion-state-v1,ingestion-replay-audit-v1?ignore_unavailable=true"
+   ```
+
+   OpenSearch answers `{"acknowledged":true}` and `HTTP 200`. `-sS` prints an error from curl itself, and the last line
+   has the status of the answer: `HTTP 403` when the user is not `ADMIN`, and `HTTP 401` when the user is not in
+   OpenSearch yet, which can take a minute after step 2. Run the command in step 3 again: the indices that were deleted
+   are not in the list.
+
+5. Start the app again. When it starts, it makes its four indices and stores the stylesheet in `ingestion-state-v1`.
+   The archive has no pages until a paths event arrives, or until the nightly full sweep at 02:00 stores the first
+   snapshot of every page:
+
+   ```bash
+   kubectl scale deployment navno-cms-archive-ingestion --namespace navno --context dev-gcp --replicas 1
+   ```
+
+   The next deploy starts it as well. The replay makes the indices of its test archive when its next run starts: see
+   "Replay the history in XP".
+
+The bucket can stay as it is. Each object is named by the SHA-256 of its bytes, and a run that stores the same bytes
+again finds the object there. An object that is kept has the description from the archive that was deleted, because an
+object is never uploaded again. To empty the bucket as well, while the app and the job are stopped:
+
+```bash
+gcloud storage rm "gs://navno-cms-archive-replay-test-dev/**"
+```
+
+The app's bucket is `navno-cms-archive-ingestion-dev`.
+
 ## Run it from the command line
 
 ```console

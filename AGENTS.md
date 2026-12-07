@@ -836,7 +836,7 @@ of a Naisjob in nais/liberator, and its variables against `parseReplayConfig()`.
   never store such a file in the app's bucket. To start a test over, delete the five `replay-test-` indices: the four
   that the sink stores in, and `replay-test-ingestion-replay-audit-v1`, which has the audit. If that one is kept, it
   still has the lines of the runs into the archive that was deleted. Deleting an index takes the access level `admin` in
-  OpenSearch, and the job has `readwrite`. The objects in the bucket can stay: each one is named by the SHA-256 of its
+  OpenSearch, and the job has `readwrite`. "Delete the archive in dev" in the README has the commands. The objects in the bucket can stay: each one is named by the SHA-256 of its
   bytes, so a run that stores the same bytes again finds the object there. Deleting the job leaves the bucket and its
   objects, because naiserator keeps a bucket unless `cascadingDelete` is set.
 - **A run replays every page of every layer.** Since 2026-12-04, `.nais/replay.yml` sets no `REPLAY_MAX_PAGES` and no
