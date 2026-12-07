@@ -81,8 +81,64 @@ describe('createOpenSearchSink', () => {
 			mappings: { dynamic: boolean; properties: Record<string, { type: string }> };
 		};
 		assert.equal(mappings.dynamic, false);
-		assert.deepEqual(mappings.properties.text, { type: 'text' });
-		assert.deepEqual(mappings.properties.title, { type: 'text' });
+		assert.equal(mappings.properties.text?.type, 'text');
+		assert.equal(mappings.properties.title?.type, 'text');
+	});
+
+	test('indexes the title and the text a second time, analyzed for Norwegian, as <field>.norwegian', async () => {
+		const { openSearch } = await setUp();
+
+		const propertiesOf = (index: string) => {
+			const request = openSearch.requests.find(({ path }) => path === `/${index}`);
+			assert.ok(request);
+			return (request.body as { mappings: { properties: Record<string, unknown> } }).mappings.properties;
+		};
+		// The field itself is searched for the exact word. In the copy, `dagpenger` also finds `dagpengene`.
+		const fullText = { type: 'text', fields: { norwegian: { type: 'text', analyzer: 'norwegian' } } };
+		assert.deepEqual(propertiesOf(SNAPSHOTS).text, fullText);
+		assert.deepEqual(propertiesOf(SNAPSHOTS).title, fullText);
+		assert.deepEqual(propertiesOf(PAGES).title, fullText);
+	});
+
+	test('indexes the id of the XP version of a snapshot, and the URL of each link that is at most 8191 characters', async () => {
+		const { openSearch } = await setUp();
+
+		const requestForSnapshotsIndex = openSearch.requests.find(({ path }) => path === `/${SNAPSHOTS}`);
+		assert.ok(requestForSnapshotsIndex);
+		const { mappings } = requestForSnapshotsIndex.body as { mappings: { properties: Record<string, unknown> } };
+		// To find the snapshots of a version in XP, by `version.id`
+		assert.deepEqual(mappings.properties.version, { properties: { id: { type: 'keyword' } } });
+		// To find the pages that linked to a page, by `links.href`. OpenSearch rejects a document with a keyword of
+		// more than 32 766 bytes, and 8191 characters are at most 32 764 bytes.
+		assert.deepEqual(mappings.properties.links, {
+			properties: { href: { type: 'keyword', ignore_above: 8191 } },
+		});
+	});
+
+	test('stores the XP version and the links of a snapshot in its document, which version.id and links.href are indexed from', async () => {
+		const { sink, openSearch } = await setUp();
+		const { files: _, ...parsed } = parsePage(
+			'<html lang="no"><head><title>Side - nav.no</title></head><body><main><p><a href="/aap#sok">Søk AAP</a></p></main></body></html>',
+			{ url: `${SITE}/side` }
+		);
+		const version = { id: 'f1022c4c-f478-4224-a25a-f1030ad7c091', time: '2025-07-31T08:15:09.052Z' };
+
+		await sink.putSnapshot({
+			key: KEY,
+			number: 1,
+			status: 'page',
+			capturedAt: '2025-08-01T06:00:00.000Z',
+			cause: 'replay',
+			url: `${SITE}/side`,
+			...parsed,
+			files: [],
+			version,
+		});
+
+		const document = openSearch.documents(SNAPSHOTS).get(`${KEY}:1`);
+		assert.deepEqual(document?.version, version);
+		// The URL of a link has its fragment. A search for the URL of the page that the link points to doesn't find it.
+		assert.deepEqual(document?.links, [{ href: `${SITE}/aap#sok`, text: 'Søk AAP', kind: 'page' }]);
 	});
 
 	test('indexes the name of the object of a snapshot, and the id and the URL of each file the page links to', async () => {

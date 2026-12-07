@@ -49,6 +49,25 @@ const PAGES_PER_REQUEST = 1000;
 // The sink makes an index only when it doesn't exist, so a field that is added here is not indexed in an index that
 // exists. To index it there, add the field with `PUT /<index>/_mapping`, and then index the documents again with
 // `POST /<index>/_update_by_query`.
+//
+// On 2026-12-04, three things were added for the viewer: the copy `norwegian` of `title` and `text`, `version.id` and
+// `links.href`. An index that was made before that day has none of them.
+
+// A full-text field that is indexed twice. The field itself has OpenSearch's standard analysis, which finds the exact
+// word. Its copy, `<field>.norwegian`, has the analyzer `norwegian`, which removes the endings of Norwegian words: a
+// search for `dagpenger` in `text.norwegian` also finds a page that has `dagpengene`. The analyzer also leaves out the
+// most common Norwegian words, such as `er` and `ved`, so they can't be searched for in the copy.
+//
+// `norwegian` is made for bokmål, and OpenSearch has no analyzer for nynorsk. The copy has every page analyzed as
+// bokmål, whatever its language. Its rules remove the usual endings of nynorsk too: `dagpengar` and `dagpengane` are
+// indexed as `dagpenger` is. A page in another language is still found by its exact words, in the field itself.
+const FULL_TEXT = { type: 'text', fields: { norwegian: { type: 'text', analyzer: 'norwegian' } } };
+
+// The longest keyword that is indexed, in characters. OpenSearch rejects a whole document when one of its keywords is
+// longer than 32 766 bytes. A character is at most 4 bytes, so a keyword of 8191 characters is under that. With this
+// as the `ignore_above` of a field, a longer value is left out of the index, and the document is stored with it.
+const LONGEST_INDEXED_KEYWORD = 8191;
+
 const PAGE_PROPERTIES = {
 	key: { type: 'keyword' },
 	number: { type: 'integer' },
@@ -56,7 +75,7 @@ const PAGE_PROPERTIES = {
 	capturedAt: { type: 'date' },
 	checkedAt: { type: 'date' },
 	lastSeenUrl: { type: 'keyword' },
-	title: { type: 'text' },
+	title: FULL_TEXT,
 };
 
 const SNAPSHOT_PROPERTIES = {
@@ -69,9 +88,9 @@ const SNAPSHOT_PROPERTIES = {
 	location: { type: 'keyword' },
 	hash: { type: 'keyword' },
 	lang: { type: 'keyword' },
-	title: { type: 'text' },
+	title: FULL_TEXT,
 	// The full text of the page
-	text: { type: 'text' },
+	text: FULL_TEXT,
 	meta: {
 		properties: {
 			contentId: { type: 'keyword' },
@@ -85,6 +104,16 @@ const SNAPSHOT_PROPERTIES = {
 	rawHtmlObject: { type: 'keyword' },
 	// The files that the page links to, to find the pages that link to a file by the id or the URL of the file
 	files: { properties: { id: { type: 'keyword' }, url: { type: 'keyword' } } },
+	// The id of the version in XP that the snapshot was rendered from, to find the snapshots of a version: a link to
+	// today's viewer of XP content has that id. Only a `page` snapshot from a source that fetches from XP has a version,
+	// which is every `page` snapshot from the replay. A snapshot of a page that was fetched from the site has none.
+	version: { properties: { id: { type: 'keyword' } } },
+	// The URL of each link in the page, to find the pages that linked to a page. The URL is the whole URL of the link,
+	// with its query string and its fragment: a link to `/aap#sok` on www.nav.no is `https://www.nav.no/aap#sok`, and a
+	// search for `https://www.nav.no/aap` doesn't find it. A link to a place on the page itself has only the fragment,
+	// such as `#hvem`. The URL of a link can be of any length, so a URL that is too long to be indexed is left out of
+	// the index, and doesn't stop the snapshot from being stored.
+	links: { properties: { href: { type: 'keyword', ignore_above: LONGEST_INDEXED_KEYWORD } } },
 };
 
 const FILE_PROPERTIES = {
@@ -198,13 +227,15 @@ const pageDocumentOf = (snapshot: z.infer<typeof snapshotFieldsSchema>): PageDoc
  *                                             `id` and the `url` of the file.
  * ```
  *
- * It makes the four indices if they don't exist. `text` and `title` of a snapshot are indexed for full-text search.
+ * It makes the four indices if they don't exist. `text` and `title` of a snapshot are indexed for full-text search,
+ * and a second time as `text.norwegian` and `title.norwegian`, where a search for `dagpenger` also finds `dagpengene`.
  * With `indexPrefix`, the name of each index has the prefix before it, and the indices above are not used.
  *
  * An object in the bucket is found from OpenSearch: a file by `sha256` in `ingestion-files-v1`, and a page by
  * `rawHtmlObject` in `ingestion-snapshots-v1`. The pages that link to a file are found by `files.id` or `files.url` in
- * `ingestion-snapshots-v1`. The custom metadata of an object identifies it without OpenSearch. The bucket stores the
- * same bytes once, so an object that two snapshots or two files share has the custom metadata of the one that was
+ * `ingestion-snapshots-v1`. The pages that linked to a page are found there by `links.href`, and the snapshots of a
+ * version in XP by `version.id`. The custom metadata of an object identifies it without OpenSearch. The bucket stores
+ * the same bytes once, so an object that two snapshots or two files share has the custom metadata of the one that was
  * stored first.
  *
  * It also stores the stylesheet, `src/archive.css`, each time it is made, which is each time the app starts. The

@@ -186,6 +186,25 @@ curl -s -u "$OPEN_SEARCH_USERNAME:$OPEN_SEARCH_PASSWORD" "$OPEN_SEARCH_URI/inges
 	-d '{"size":1000,"_source":["key","number","url","capturedAt"],"query":{"term":{"files.id":"02d00685-1f90-4623-9b6a-192a4734b633:f6766cb12a3d0552450541229330da64b9b1c67d"}}}'
 ```
 
+Three fields of `ingestion-snapshots-v1` are indexed for the viewer. Each line here is the `-d` of a search like the
+one above:
+
+```json
+{"query":{"multi_match":{"query":"dagpenger","fields":["title.norwegian","text.norwegian"]}}}
+{"query":{"term":{"version.id":"f1022c4c-f478-4224-a25a-f1030ad7c091"}}}
+{"query":{"bool":{"should":[{"term":{"links.href":"https://www.nav.no/aap"}},{"prefix":{"links.href":"https://www.nav.no/aap#"}},{"prefix":{"links.href":"https://www.nav.no/aap?"}}]}}}
+```
+
+- `title.norwegian` and `text.norwegian` have the title and the text without the endings of Norwegian words. The first
+  search also finds a page that has `dagpengene`. `title` and `text` themselves find the exact word.
+- `version.id` is the id of the version in XP that a snapshot was rendered from. Every `page` snapshot from the replay
+  has one. A snapshot that the app stores has none, because the app fetches the page from the site.
+- `links.href` is the URL of each link in a page, with its query string and its fragment. The third search finds the
+  snapshots that link to `https://www.nav.no/aap`, also to a place on that page, such as `https://www.nav.no/aap#sok`.
+
+An index that was made before 2026-12-04 doesn't have the three fields. [AGENTS.md](AGENTS.md) shows how to add a field
+to an index that exists.
+
 Without OpenSearch, `gcloud storage objects describe gs://navno-cms-archive-ingestion-prod/<name>` shows the custom
 metadata of an object: the key, the URL and the time of the snapshot for a page, and the id and the URL of the file for
 a file.
@@ -259,10 +278,41 @@ reason. If the replay has not stopped 150 seconds after the signal, it logs that
 once.
 
 A run also stores an audit: a line for each page that it is done with, and a line for everything that it left out, with
-the reason. For a run into a directory, the audit is the file `replay-audit.jsonl` in that directory, with one JSON
-object on each line. The lines of a run come after the lines of the runs before it. These are the lines of a run of two
-pages against the fake XP that the tests use. One version of `/dagpenger` was not a page, a file that the page links to
-could not be stored, and XP failed for `/aap`:
+the reason. "Read the audit of a replay" below shows where the audit is, and how to read it.
+
+The first part of the command reads the secret with the [`nais` CLI](https://doc.nais.io/services/secrets/how-to/get-platform-secret/),
+into a variable that only this command gets, so the secret is not shown. `nav-enonicxp-dev1` is the Nais secret that XP
+and the frontend in dev share. Nais records that its values were read, with the reason. If the secret can't be read,
+the replay stops before it sends a request, with `Invalid environment variables`.
+
+Without `ARCHIVE_DIR`, the replay stores in OpenSearch and the bucket, with the same variables as the app. That has to
+run in a pod on Nais, because the bucket is written to as the service account of the pod. On Nais, the replay is the
+Naisjob in `.nais/replay.yml`:
+
+1. Run the workflow "Run a replay in dev". The deploy starts a full run: every page of every layer, eight pages at a
+   time. It stores in a test archive of its own: the indices whose names start with `replay-test-`, and the bucket
+   `navno-cms-archive-replay-test-dev`. The audit of the run is in the index `replay-test-ingestion-replay-audit-v1`:
+   see "Read the audit of a replay".
+   For a short run, set `REPLAY_MAX_PAGES` in `.nais/replay.yml` first.
+2. For the next run, open the job `navno-cms-archive-replay` in Nais Console. Change the settings with "Set environment
+   variables", such as `REPLAY_MAX_PAGES` or `REPLAY_CONCURRENCY`, and start the run with "Trigger run". The settings
+   are kept until the next deploy. Leave `REPLAY_INDEX_PREFIX` as it is, so that the run stays in the test archive.
+
+Start one run at a time: neither a deploy nor "Trigger run" waits for a run that is going. The job can't store in the
+app's archive. [AGENTS.md](AGENTS.md) explains both, under "The replay on Nais".
+
+## Read the audit of a replay
+
+A run of the replay stores an audit: a line for each page that it is done with, and a line for everything that it left
+out, with the reason. It is the record of what the archive lacks. The log of a run is something else. It has a
+`Page replayed` line for each page, with the number of the page and the number of pages, so it shows how far a run has
+come, and it is not stored with the archive. [AGENTS.md](AGENTS.md) has what the lines of the audit mean, under "The
+audit of the replay", and the comment at the top of `src/replay/audit.ts` has a table of every `what` and `reason`.
+
+For a run into a directory, the audit is the file `replay-audit.jsonl` in that directory, with one JSON object on each
+line. The lines of a run come after the lines of the runs before it. These are the lines of a run of two pages against
+the fake XP that the tests use. One version of `/dagpenger` was not a page, a file that the page links to could not be
+stored, and XP failed for `/aap`:
 
 ```json
 {"kind":"run-started","settings":{"publicOrigin":"https://www.nav.no","defaultLocale":"no","followSharedContent":true,"skipFailedRenders":false,"concurrency":1,"maxFailuresInARow":10},"run":"2026-12-03T14:22:00.405Z","at":"2026-12-03T14:22:00.406Z"}
@@ -284,27 +334,64 @@ jq -c 'select(.kind == "left-out")' captures/replay-dev/replay-audit.jsonl
 jq -c 'select(.kind == "page" and .outcome == "stopped")' captures/replay-dev/replay-audit.jsonl
 ```
 
-[AGENTS.md](AGENTS.md) has what the lines mean, under "The audit of the replay".
+For a run on Nais, the audit is in OpenSearch. Each line is a document in the index
+`replay-test-ingestion-replay-audit-v1`, in the instance `cms-archive-prototype`, and has the same fields as a line in
+the file. The index has the lines of every run that has stored in it. These fields can be searched on: `kind`, `run`,
+`at`, `key`, `path`, `outcome`, `what`, `reason`, `version`, `asOf`, `url`, `content` and `leftOut`.
 
-The first part of the command reads the secret with the [`nais` CLI](https://doc.nais.io/services/secrets/how-to/get-platform-secret/),
-into a variable that only this command gets, so the secret is not shown. `nav-enonicxp-dev1` is the Nais secret that XP
-and the frontend in dev share. Nais records that its values were read, with the reason. If the secret can't be read,
-the replay stops before it sends a request, with `Invalid environment variables`.
+The commands below run on a machine on naisdevice that has the `nais` CLI and `jq`. The first one makes a user in
+OpenSearch that can read for a day, and sets its host, its port, its username and its password as variables in the
+shell. The other commands use those variables, so they have to run in the same shell. The Nais documentation describes
+the command under
+[temporary credentials](https://doc.nav.cloud.nais.io/persistence/opensearch/how-to/temporary-credentials/):
 
-Without `ARCHIVE_DIR`, the replay stores in OpenSearch and the bucket, with the same variables as the app. That has to
-run in a pod on Nais, because the bucket is written to as the service account of the pod. On Nais, the replay is the
-Naisjob in `.nais/replay.yml`:
+```bash
+eval "$(nais opensearch credentials cms-archive-prototype --team navno --environment dev-gcp --permission READ --ttl 1d)"
+```
 
-1. Run the workflow "Run a replay in dev". The deploy starts a full run: every page of every layer, eight pages at a
-   time. It stores in a test archive of its own: the indices whose names start with `replay-test-`, and the bucket
-   `navno-cms-archive-replay-test-dev`. The audit of the run is in the index `replay-test-ingestion-replay-audit-v1`.
-   For a short run, set `REPLAY_MAX_PAGES` in `.nais/replay.yml` first.
-2. For the next run, open the job `navno-cms-archive-replay` in Nais Console. Change the settings with "Set environment
-   variables", such as `REPLAY_MAX_PAGES` or `REPLAY_CONCURRENCY`, and start the run with "Trigger run". The settings
-   are kept until the next deploy. Leave `REPLAY_INDEX_PREFIX` as it is, so that the run stays in the test archive.
+This counts the lines: the pages with each outcome, and the lines for each thing that was left out and each reason. It
+counts every line in the index, however many there are:
 
-Start one run at a time: neither a deploy nor "Trigger run" waits for a run that is going. The job can't store in the
-app's archive. [AGENTS.md](AGENTS.md) explains both, under "The replay on Nais".
+```bash
+curl -s -u "$OPEN_SEARCH_USERNAME:$OPEN_SEARCH_PASSWORD" -H 'content-type: application/json' "https://$OPEN_SEARCH_HOST:$OPEN_SEARCH_PORT/replay-test-ingestion-replay-audit-v1/_search?size=0" -d '{"aggs":{"pages":{"terms":{"field":"outcome"}},"leftOut":{"terms":{"field":"what"},"aggs":{"reason":{"terms":{"field":"reason"}}}}}}' | jq -c '{pages: ([.aggregations.pages.buckets[] | {(.key): .doc_count}] | add), leftOut: ([.aggregations.leftOut.buckets[] | {(.key): ([.reason.buckets[] | {(.key): .doc_count}] | add)}] | add)}'
+```
+
+It prints one object. `pages` has the number of pages for each `outcome`. `leftOut` has the number of lines for each
+`what`, and under it for each `reason`. Every line has the time its run started, as `run`. To count the lines of one
+run only, add a query with that time before `"aggs"`, such as
+`"query":{"term":{"run":"2026-12-03T14:22:00.405Z"}},`.
+
+This prints the 20 lines that were stored last, newest first. While a run is going, it shows what the run left out a
+moment ago, and the pages it has just finished:
+
+```bash
+curl -s -u "$OPEN_SEARCH_USERNAME:$OPEN_SEARCH_PASSWORD" -H 'content-type: application/json' "https://$OPEN_SEARCH_HOST:$OPEN_SEARCH_PORT/replay-test-ingestion-replay-audit-v1/_search" -d '{"size":20,"sort":[{"at":"desc"}]}' | jq -c '.hits.hits[]._source'
+```
+
+This prints the lines with one reason: here what XP could not return, because the next version of the page was saved
+by then. Write another reason to read the lines for it, or `what`, `outcome`, `key` or `path` instead of `reason` to
+search on another field:
+
+```bash
+curl -s -u "$OPEN_SEARCH_USERNAME:$OPEN_SEARCH_PASSWORD" -H 'content-type: application/json' "https://$OPEN_SEARCH_HOST:$OPEN_SEARCH_PORT/replay-test-ingestion-replay-audit-v1/_search" -d '{"size":100,"sort":[{"at":"desc"}],"query":{"term":{"reason":"next-version-saved"}}}' | jq -c '.hits.hits[]._source'
+```
+
+This prints the pages whose replay stopped, each with the reason as `detail`. A later run goes through those pages
+again:
+
+```bash
+curl -s -u "$OPEN_SEARCH_USERNAME:$OPEN_SEARCH_PASSWORD" -H 'content-type: application/json' "https://$OPEN_SEARCH_HOST:$OPEN_SEARCH_PORT/replay-test-ingestion-replay-audit-v1/_search" -d '{"size":100,"sort":[{"at":"desc"}],"query":{"term":{"outcome":"stopped"}}}' | jq -c '.hits.hits[]._source'
+```
+
+This prints the first and the last line of each run, newest first. The first line of a run has its settings, and the
+last has its totals. A run with a first line and no last line is still going, or was killed:
+
+```bash
+curl -s -u "$OPEN_SEARCH_USERNAME:$OPEN_SEARCH_PASSWORD" -H 'content-type: application/json' "https://$OPEN_SEARCH_HOST:$OPEN_SEARCH_PORT/replay-test-ingestion-replay-audit-v1/_search" -d '{"size":20,"sort":[{"at":"desc"}],"query":{"terms":{"kind":["run-started","run-ended"]}}}' | jq -c '.hits.hits[]._source'
+```
+
+A search returns as many lines as its `size`, and OpenSearch allows at most 10 000 in one search. A run with another
+`REPLAY_INDEX_PREFIX` has its audit in the index with that prefix, and a run without one in `ingestion-replay-audit-v1`.
 
 ## Run it from the command line
 

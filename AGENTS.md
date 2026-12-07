@@ -193,7 +193,38 @@ Other things to know about the structure:
   at the top of `openSearchSink.ts`, such as `SNAPSHOT_PROPERTIES`. A field that is added to a list is therefore not
   indexed in an index that exists. To index it there, add it to the index with `PUT /<index>/_mapping`, and index the
   documents again with `POST /<index>/_update_by_query`. On 2026-12-02, `rawHtmlObject` and `files` were added to
-  `SNAPSHOT_PROPERTIES`.
+  `SNAPSHOT_PROPERTIES`. On 2026-12-04, `version` and `links` were added to it, and `title` and `text` got the copy
+  `norwegian`, in `PAGE_PROPERTIES` too.
+- **Three things are indexed for the viewer, which doesn't search in them yet.** They were added on 2026-12-04, before
+  the run whose archive is kept, because of the rule above. The definitions follow the documentation of OpenSearch,
+  and have not been sent to a real OpenSearch. If OpenSearch rejects one of them, the sink throws when it makes the
+  index, and the app or the replay stops as it starts.
+  - **`title.norwegian` and `text.norwegian` find a word in its other forms.** `title` and `text` are indexed twice. The
+    field itself has OpenSearch's standard analysis, and finds the exact word. The copy has the analyzer `norwegian`,
+    which removes the endings of Norwegian words by fixed rules: `dagpenger` and `dagpengene` are both indexed as
+    `dagpeng`, so a search for one finds the other. `dagpeng` is not a word. It is what is left of the two words without
+    their endings, and it is only in the index: the stored text of a page is not changed. The rules have no list of
+    words, so they are wrong for some. `bok` and `bøker` are not indexed as the same, and `lov`, `loven`, `lover` and
+    `love` all are. The analyzer is made for bokmål, and OpenSearch has none for nynorsk, so every page is analyzed as
+    bokmål, whatever its language. Its rules remove the usual endings of nynorsk too: `dagpengar` and `dagpengane` are
+    indexed as `dagpeng`. The analyzer leaves out the most common Norwegian words, such as `er` and `ved`, so an exact
+    phrase is searched for in the field itself. On 2026-12-04 the search on nav.no gave 84 hits for each of `dagpenger`,
+    `dagpengene`, `dagpengar`, `dagpengane` and `dagpeng`, so it finds a word by its other forms too. How it does that
+    was not looked at. The examples were run that day against the rules of the stemmer as its documentation has them
+    (snowballstem.org), and not in OpenSearch. `POST /<index>/_analyze` with `{ "field": "text.norwegian", "text":
+    "dagpenger dagpengene" }` shows what OpenSearch makes of them.
+  - **`version.id` finds the snapshots of a version in XP.** A link to today's viewer has the id of a version,
+    `/xp/<content id>/<layer>/<version id>`, and the new viewer can answer such a link with one search. Only a `page`
+    snapshot from a source that fetches from XP has a version. Every `page` snapshot from the replay has one. A
+    snapshot that the app stores has none, because the app fetches from the site. A version that changed nothing a
+    visitor could see has no snapshot, and a version has several snapshots when shared content that it uses changed
+    while it was the published one. A search for a version can therefore find no snapshot, or more than one.
+  - **`links.href` finds the pages that linked to a page.** It has the URL of each link as the parser resolved it, with
+    its query string and its fragment. A link to `/aap#sok` on www.nav.no is `https://www.nav.no/aap#sok`, and a search
+    for `https://www.nav.no/aap` doesn't find it. To find every link to a page, search for the URL, and for the URLs
+    that start with the URL and `#` or `?`. A page that has moved is linked to by the URL it had then. A URL of more
+    than 8191 characters is not indexed (`ignore_above`), and its snapshot is stored: without the limit, OpenSearch
+    rejects a whole document that has a keyword of more than 32 766 bytes.
 - **The code follows the style of `~/Nav/navno-server` and `~/Nav/nav-client-ip`.** That means arrow functions, factory
   functions, no classes, `type` instead of `interface`, the `.ts` extension in imports, and a comment where the code
   doesn't show the reason for something.
