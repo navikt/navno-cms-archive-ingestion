@@ -492,10 +492,15 @@ examples has the URL `https://www.nav.no/side`. The parser resolves every `href`
 The replay stores the past in the archive. For every page that is published in XP now, it goes through the versions
 that XP has of the page, oldest first, and stores a snapshot for each time the page changed. `pnpm replay` runs it.
 
-It has been run against XP five times. The first four were on 2026-12-01, each time for three pages in dev, into a
-directory. The fifth was a full run on 2026-12-04, of every page in dev, into the test archive in OpenSearch and a
-bucket. In the first four runs, a version had the time it was saved. The rules about the time a version was published
-are from 2026-12-03, and the fifth run had them.
+It has been run against XP six times. The first four were on 2026-12-01, each time for three pages in dev, into a
+directory. The fifth was a full run on 2026-12-04, and the sixth a full run from 2026-12-07 to 2026-12-08, each of every
+page in dev, into the test archive in OpenSearch and a bucket. In the first four runs, a version had the time it was
+saved. The rules about the time a version was published are from 2026-12-03, and the fifth and the sixth run had them.
+In the sixth run, XP in dev sent the time of the commit for versions of the pages in English and nynorsk, which that run
+replayed last: the audit of the run dates some of them with it. Nothing that the run stored shows whether XP sent it for
+the pages in bokmål. On the afternoon after the run, XP in dev sent no time of a commit for one of the pages in English,
+and nav-enonicxp had not been deployed in between. Since 2026-12-08 the replay checks every answer for the times: see
+the rule about an answer without them.
 
 - The first run stored 12 snapshots, each one a change to the text or the images of its page. It showed two bugs: an
   office page was not rendered when its editorial page changed, and the parser didn't read a layer in the URL of an
@@ -554,9 +559,9 @@ are from 2026-12-03, and the fifth run had them.
   time of its commit and its `publish.from`, as `publishedAt`. Example: a version that was saved on a Monday at 14:00
   and published on the Tuesday at 09:00 has Tuesday 09:00, and a version that was scheduled on the Monday for Friday at
   08:00 has Friday 08:00. The version before it was the published one until then. A first publish, and a publish after
-  an unpublishing, make the version at that moment, so there the two times are the same. For a version that XP sends no
-  `committedTime` for, the time is the time it was saved, or its `publish.from` when that is later. Until 2026-12-03
-  every version had the time it was saved. The viewer has shown a scheduled version with its `publish.from` since
+  an unpublishing, make the version at that moment, so there the two times are the same. XP has to send the time of the
+  commit of every version: see the rule about an answer without it. Until 2026-12-03 every version had the time it was
+  saved. The viewer has shown a scheduled version with its `publish.from` since
   navikt/navno-cms-archive#393.
 - **The time of a commit is used only when it can be the time the version was published.** That is a time after the
   version was saved, before the next version was saved, and before the content was unpublished. A publish pushes the
@@ -564,6 +569,29 @@ are from 2026-12-03, and the fifth run had them.
   a later commit when the version is committed again, and the time of that commit is not the time the version was
   published. For such a commit, the version has the time it was saved. A commit that replaced the first one before the
   next version was saved can't be told from the first one, and gives the version a later time than it had.
+- **An answer from XP that lists a version without the time of its commit stops the replay of the page.** Every version
+  that XP lists has a commit, and XP sends the time of it as `committedTime`. XP leaves the time out when it can't read
+  the commit, and logs `Failed to get commit …` (`getCommittedTime()` in nav-enonicxp). Without the time, a version
+  that was published later than it was saved would get the time it was saved, and a later run could not correct the
+  snapshot: a snapshot is never stored before one that the page already has. The client asks again for such an answer,
+  twice, as for an answer of 500. When no attempt gets the times, the replay of the page stops, also with
+  `REPLAY_SKIP_FAILED_RENDERS`, and a later run continues the page. That goes for the list of the versions of the page,
+  for the page as of a time, and for shared content that it uses. When XP sends no times for shared content that many
+  pages use, every one of those pages stops, and the run stops when 10 pages in a row have failed. A file whose versions
+  XP lists without the times is not stored for that render, and the replay of the page goes on: the bytes of a file are
+  checked against the fingerprint in its link, whatever times XP sent. Example: on 2026-12-08 at about 14:40, XP in dev
+  listed the 34 versions of /ikke-penger/en with `committedTime: null`. The run in dev had replayed that page at about
+  02:00 the same day, and had got the time of a commit for it then. The cause is not known.
+- **What is logged about an answer without the time of a commit is made for finding the cause afterwards.** Whether XP sends the times can change from one hour to the next, as it did on 2026-12-08, so what the replay records when it happens is what there is to go on. Each such answer is
+  logged as a warning, `XP listed versions without the time of their commit`, with the content, the number of the
+  attempt, how many versions XP listed, how many of them had no time, the first three of those with the id of their
+  commit and the time they were saved, and the headers of the answer, without `set-cookie`. An attempt that gets the
+  times after that logs `XP sent the time of every commit when it was asked again`. When no attempt gets them, the
+  client asks XP once more, for the content of the last answer that had the times. If XP sends no times for that content either, it probably sends none for any content. If it sends them, it sends none for some content only. The error has all of
+  it, and is the `detail` of the `page` line in the audit, or of the `file` line: `XP sent no time of the commit for 34
+  of the 34 versions in its answer for 7135fcc5-…:en, in 3 answers, from … to …. Versions without it: … (commit …), …,
+  and 31 more. XP sent the times for 0c1d…:no at …, and sends them for it now.` The line `Failed to get commit …` in the
+  log of XP from the same minutes has the reason that XP had.
 - **A version that was never the published one is left out.** Content that is scheduled is in XP's list of versions from
   the time it is scheduled. A version was never public when the content was unpublished, or its next version was
   published, at or before the time the version was scheduled for. A version is not public yet when it is scheduled for a
@@ -653,6 +681,7 @@ are from 2026-12-03, and the fifth run had them.
   XP can answer 500 for one of them every time. Without the setting, the replay of every page that used that content
   in that time stops there. With it, the replay logs a warning once and goes on: the time of that version of the
   shared content is still a time to render the page at, and only the changes to what that version uses are left out.
+  An answer that lists a version without the time of its commit is not left out in this way: it stops the page.
   Shared content whose versions XP can't list is not followed at all. Example from 2026-12-01: XP in dev answered 500
   for one version of the form "Søknad om reisestønad (AAP)", which /aap shows.
 - **The log has what XP or the frontend says about a failed request.** The message of the error ends with the reason
@@ -689,22 +718,22 @@ are from 2026-12-03, and the fifth run had them.
 
 The settings are environment variables:
 
-| Variable                     | What it is                                                                                          |
-| ---------------------------- | --------------------------------------------------------------------------------------------------- |
-| `XP_ORIGIN`                  | Enonic XP: `https://www.nav.no`, or `https://www.dev.nav.no` in dev.                                |
-| `RENDER_URL`                 | The frontend's `/render-from-props`: `https://www.intern.dev.nav.no/render-from-props` in dev.      |
-| `SERVICE_SECRET`             | The secret that XP and the frontend expect.                                                         |
-| `PUBLIC_ORIGIN`              | The origin the pages have in public. `SITE_ORIGIN` is used when it is not set, as in the app.       |
-| `ARCHIVE_DIR`                | A directory to store in. Without it: OpenSearch and the bucket, with the four variables of the app. |
-| `REPLAY_INDEX_PREFIX`        | Written before the name of each index, so that a test run stores in indices of its own.             |
-| `REPLAY_LOCALES`             | The layers to replay, such as `no,en`. Every layer when it is not set.                              |
-| `REPLAY_CONTENT_IDS`         | Replays only the pages with these content ids, with commas between them.                            |
-| `REPLAY_MAX_PAGES`           | Replays only this many pages.                                                                       |
-| `REPLAY_SHARED_CONTENT`      | `false` renders each version at its own time only. `true` when it is not set.                       |
-| `REPLAY_SKIP_FAILED_RENDERS` | `true` leaves out what XP or the frontend fails for, and goes on. `false` when it is not set.       |
-| `REPLAY_CONCURRENCY`         | How many pages are replayed at the same time: 1 to 16. 1 when it is not set.                        |
-| `REPLAY_PROGRESS_FILE`       | The file that the pages that are done are recorded in.                                              |
-| `REPLAY_DEFAULT_LOCALE`      | The locale of XP's default layer. `no` when it is not set.                                          |
+| Variable                     | What it is                                                                                                                                                  |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `XP_ORIGIN`                  | Enonic XP: `https://www.nav.no`, or `https://www.dev.nav.no` in dev.                                                                                        |
+| `RENDER_URL`                 | The frontend's `/render-from-props`: `https://www.intern.dev.nav.no/render-from-props` in dev.                                                              |
+| `SERVICE_SECRET`             | The secret that XP and the frontend expect.                                                                                                                 |
+| `PUBLIC_ORIGIN`              | The origin the pages have in public. `SITE_ORIGIN` is used when it is not set, as in the app.                                                               |
+| `ARCHIVE_DIR`                | A directory to store in. Without it: OpenSearch and the bucket, with the four variables of the app.                                                         |
+| `REPLAY_INDEX_PREFIX`        | Written before the name of each index, so that a test run stores in indices of its own.                                                                     |
+| `REPLAY_LOCALES`             | The layers to replay, such as `no,en`. Every layer when it is not set.                                                                                      |
+| `REPLAY_CONTENT_IDS`         | Replays only the pages with these content ids, with commas between them.                                                                                    |
+| `REPLAY_MAX_PAGES`           | Replays only this many pages.                                                                                                                               |
+| `REPLAY_SHARED_CONTENT`      | `false` renders each version at its own time only. `true` when it is not set.                                                                               |
+| `REPLAY_SKIP_FAILED_RENDERS` | `true` leaves out what XP or the frontend fails for, and goes on. `false` when it is not set. An answer without the time of a commit stops the page anyway. |
+| `REPLAY_CONCURRENCY`         | How many pages are replayed at the same time: 1 to 16. 1 when it is not set.                                                                                |
+| `REPLAY_PROGRESS_FILE`       | The file that the pages that are done are recorded in.                                                                                                      |
+| `REPLAY_DEFAULT_LOCALE`      | The locale of XP's default layer. `no` when it is not set.                                                                                                  |
 
 With `REPLAY_INDEX_PREFIX=replay-test-`, the pages are stored in `replay-test-ingestion-pages-v1`. The prefix doesn't
 change the bucket: a test run stores in the bucket that `BUCKET_NAME` names, each object named by the SHA-256 of its
@@ -721,10 +750,11 @@ What the replay doesn't do:
   captures the page. XP's main branch lists such a version since navikt/nav-enonicxp#2693, when the page was unpublished
   before it. The branches that the replay needs don't have that change. A file that was published again without a
   change is fetched: see the rule about the version of a file that is published now.
-- **The time a version was published, from an XP that doesn't send it.** The time is the `committedTime` of a version,
-  which XP sends from the change of 2026-12-03 in nav-enonicxp (`withCommittedTime()`). From an XP without that change,
-  a version that was saved on a Monday and published on the Tuesday gets the Monday. A version that was scheduled gets
-  the time it was scheduled for from any XP.
+- **A replay against an XP that doesn't send the time of each commit.** The time is the `committedTime` of a version,
+  which XP sends from the change of 2026-12-03 in nav-enonicxp (`withCommittedTime()`). An XP without that change lists
+  every version without it, so every page stops, and the run stops after the first 10 pages. Until 2026-12-08, the
+  replay gave such a version the time it was saved: a version that was saved on a Monday and published on the Tuesday
+  got the Monday.
 - **Shared content as it was public at a time.** XP picks the shared content of a page for a time by the time each
   version was saved. Example: a fragment was saved on a Monday and published on the Tuesday, and a page that uses it got
   a new version on the Monday evening. The snapshot of the page from the Monday evening has the new fragment, a day
@@ -997,8 +1027,11 @@ repositories can change the behaviour, and break this app.
   `unpublishedTime` is the time of the next committed version, when that one has no `publish.from`. A version from
   before XP got layers has the id and the layer that the content had then, as `nodeId` and `locale`, and XP has to be
   asked for it with those. Its `publishFromTime` is its `publish.from`. Its `committedTime` is the time of its commit,
-  which XP sends from the change of 2026-12-03 in nav-enonicxp (`withCommittedTime()`). XP in dev sent it on
-  2026-12-04.
+  which XP sends from the change of 2026-12-03 in nav-enonicxp (`withCommittedTime()`), and its `commitId` is the id of
+  the commit: XP lists only the versions that have a commit. The change is on the branch `fix-attachment-replay`, which
+  has `archive-replay-support` in it, and which was deployed to XP in dev on 2026-12-04. XP in dev sent `committedTime`
+  on 2026-12-04, and in the run from 2026-12-07 to 2026-12-08, and sent null for every version of /ikke-penger/en on the afternoon after
+  it.
 - **XP lists at most 3000 versions of content, the newest ones.** `getNodeVersions()` in nav-enonicxp asks for at most
   `MAX_VERSIONS_COUNT_TO_RETRIEVE`, which is 3000, and logs a warning in XP when the content has more. In dev, two
   pages had 3000 versions in the replay on 2026-12-02, and every other page had fewer than 1000:
@@ -1109,7 +1142,9 @@ repositories can change the behaviour, and break this app.
 - **The replay needs the branch `archive-replay-support` of nav-enonicxp.** Its pull request is stacked on
   navikt/nav-enonicxp#2636. The branch gives each entry of `nodeList` its `type`, and its `publicPath` when the content
   is a page. It gives the `content` service the `time` parameter, and the `publicPath` of the version in its answer. XP
-  in dev answered with them on 2026-12-01, in the first run of the replay.
+  in dev answered with them on 2026-12-01, in the first run of the replay. The time of each commit is only on the
+  branch `fix-attachment-replay`, which has `archive-replay-support` in it. Against an XP without it, the replay stops
+  every page.
 
 ## Not implemented
 
@@ -1238,6 +1273,13 @@ snapshots that were made with the old rule can therefore be made again with the 
   version and for what it uses. The test of it now checks that XP is not asked for that version. The handler in
   `run.ts`, and the timer that doesn't keep the process going, are tested by `test/replay/run.test.ts`, which sends
   SIGTERM to the process while it waits for a render.
+- On 2026-12-08, the same was done for the check of the time of a commit: 44 behaviours were removed, one at a time,
+  from `xpClient.ts`, `renderTimes.ts`, `replayPage.ts` and `run.ts`. In the first round, no test failed for one of
+  them: the error described the first answer without the times, where it describes the last, and no test had two
+  answers that differed. It has a test now, and a test fails for each of the 44. `fakeXp()` gives every version the id
+  of a commit, and the time it was saved as the time of its commit when a test gives no other. `xp.omitCommitTimes()`
+  makes it leave the times out. The test in `test/replay/run.test.ts` that reads the warnings waits one second, for the
+  second attempt.
 - A review of the first version found twelve bugs that its tests had missed. The bugs were in the handling of pages that
   move, of captures that run at the same time, and of titles built from several elements. Each bug now has a test that
   failed before the bug was fixed. Those tests follow the comment `Found by a review of the first version` in the test

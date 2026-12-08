@@ -64,6 +64,11 @@
 //
 // `not-read`, `not-rendered` and `not-followed` are only stored by a run with `skipFailedRenders`. Without it, the
 // replay of the page stops there, and the page gets the outcome `stopped`.
+//
+// An answer from XP that lists a version of the page, or of shared content, without the time of its commit gets no
+// `left-out` line. The replay of the page stops for it also with `skipFailedRenders`, and the error is the `detail` of
+// the `page` line. For a file, the answer gives a `file` `not-stored` line, and the replay goes on. See
+// `isMissingCommitTimeError()` in `xpClient.ts`.
 import { appendFile, mkdir, open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';

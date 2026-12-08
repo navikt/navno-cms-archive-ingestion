@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { indexNodes } from '../../src/replay/nodeIndex.ts';
 import { contentIdsIn, createRenderTimeFinder, SHARED_TYPES } from '../../src/replay/renderTimes.ts';
-import { createXpClient } from '../../src/replay/xpClient.ts';
+import { createXpClient, isMissingCommitTimeError } from '../../src/replay/xpClient.ts';
 import {
 	fakeXp,
 	FRAGMENT,
@@ -518,6 +518,34 @@ describe('shared content that XP fails for, with skipUnreadableContent', () => {
 		await assert.rejects(renderTimesOf(version, (content) => unread.push(content)));
 
 		assert.deepEqual(unread, []);
+	});
+});
+
+// Found by the full run in dev on 2026-12-08: XP in dev sent the time of each commit during the night, and none the
+// afternoon after
+describe('shared content that XP lists without the time of a commit', () => {
+	const version = { raw: rawWith(FRAGMENT), locale: 'no', time: JANUARY };
+
+	test('makes the finder reject also with skipUnreadableContent, and is not passed to onUnread as content that could not be read', async () => {
+		// XP sends no times in its list of the versions of the fragment, which is the first request for the fragment
+		const listing = finderFor(fragmentThatUsedAValue(), { skipUnreadableContent: true });
+		listing.xp.omitCommitTimes(`id=${FRAGMENT}&locale=no`, 1);
+		// XP sends no times in its answer for a version of the fragment as of a time
+		const versionAsOf = finderFor(fragmentThatUsedAValue(), { skipUnreadableContent: true });
+		versionAsOf.xp.omitCommitTimes('versionId=f2');
+		const unread: unknown[] = [];
+
+		const listingError = await listing
+			.renderTimesOf(version, (content) => unread.push(content))
+			.catch((error: unknown) => error);
+		const versionError = await versionAsOf
+			.renderTimesOf(version, (content) => unread.push(content))
+			.catch((error: unknown) => error);
+
+		assert.equal(isMissingCommitTimeError(listingError), true);
+		assert.equal(isMissingCommitTimeError(versionError), true);
+		assert.deepEqual(unread, []);
+		assert.deepEqual([...listing.lines, ...versionAsOf.lines], []);
 	});
 });
 

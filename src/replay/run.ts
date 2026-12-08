@@ -53,7 +53,7 @@ try {
 
 	const report = await runReplay({
 		...options,
-		xp: createXpClient({ origin: xpOrigin, renderUrl, secret }),
+		xp: createXpClient({ origin: xpOrigin, renderUrl, secret, logger }),
 		sink,
 		progress: await openProgress(progressFile),
 		audit,

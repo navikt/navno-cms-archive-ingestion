@@ -2,7 +2,7 @@
 import { messageOf, type Logger } from '../ingest.ts';
 import { cached } from './cache.ts';
 import type { NodeIndex } from './nodeIndex.ts';
-import type { XpClient, XpVersion } from './xpClient.ts';
+import { isMissingCommitTimeError, type XpClient, type XpVersion } from './xpClient.ts';
 
 /**
  * The content types that pages show and that change without the page: a page gets no new version in XP when content
@@ -68,6 +68,10 @@ export type RenderTimeFinderOptions = {
 	 * When false, the finder rejects. When true, it logs a warning and goes on without what it could not read: content
 	 * whose versions XP can't list is taken to have no changes, and a version that XP can't return is taken to use no
 	 * shared content. XP is not asked for the same thing again.
+	 *
+	 * An answer that lists a version without the time of its commit is not skipped: the finder rejects for it also when
+	 * this is true. Without the time, a change to the content would be dated when it was saved, and not when it was
+	 * published. See `isMissingCommitTimeError()`.
 	 */
 	skipUnreadableContent?: boolean;
 	/** @default nothing is logged */
@@ -210,7 +214,7 @@ export const createRenderTimeFinder = ({
 		try {
 			return await read();
 		} catch (error) {
-			if (!skipUnreadableContent) throw error;
+			if (!skipUnreadableContent || isMissingCommitTimeError(error)) throw error;
 			const reason = messageOf(error);
 			logger.warn(warning, { ...unread, ...(versionTime === undefined ? {} : { versionTime }), reason });
 			unreadByKey.set(key, { ...unread, reason });

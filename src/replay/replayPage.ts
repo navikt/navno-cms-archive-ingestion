@@ -13,7 +13,7 @@ import { parsePage, type DataFile } from '../parser.ts';
 import type { Audit, LeftOut } from './audit.ts';
 import type { UnreadContent, VersionToRender } from './renderTimes.ts';
 import { attachmentOf } from './versionedFiles.ts';
-import type { XpClient, XpContent, XpVersion } from './xpClient.ts';
+import { isMissingCommitTimeError, type XpClient, type XpContent, type XpVersion } from './xpClient.ts';
 
 /** A page whose history is to be replayed: its content id, and the layer it is in. */
 export type PageToReplay = {
@@ -84,6 +84,10 @@ export type PageReplayerOptions = {
 	 * false, the replay of the page stops there, and a later run tries again. When true, that render is left out with
 	 * a warning, and the replay goes on with the next one. It can't be added later: a snapshot is never stored before
 	 * one that the page already has.
+	 *
+	 * An answer from XP that lists a version without the time of its commit stops the replay of the page also when this
+	 * is true. Without the time, the snapshots would get the wrong dates, and a later run can continue the page. See
+	 * `isMissingCommitTimeError()`.
 	 */
 	skipFailedRenders?: boolean;
 	/**
@@ -350,10 +354,10 @@ export const createPageReplayer = ({
 			nextSavedAt === undefined || wholeSecondOf(time) < wholeSecondOf(nextSavedAt);
 
 		// Leaves out the version, or one render of it, after XP or the frontend failed for it: with a line in the
-		// audit, a warning and a count. That is with `skipFailedRenders`. Without it, the error is thrown again, and
-		// the replay of the page stops.
+		// audit, a warning and a count. That is with `skipFailedRenders`. Without it, and when XP sent no time of a
+		// commit, the error is thrown again, and the replay of the page stops.
 		const leaveOut = async (error: unknown, entry: LeftOut & { asOf: string; detail: string }): Promise<void> => {
-			if (!skipFailedRenders) throw error;
+			if (!skipFailedRenders || isMissingCommitTimeError(error)) throw error;
 			await leftOut(entry);
 			logger.warn('Could not render a version. It was left out.', {
 				key: outcome.key,
@@ -429,7 +433,7 @@ export const createPageReplayer = ({
 				}
 			);
 		} catch (error) {
-			if (!skipFailedRenders) throw error;
+			if (!skipFailedRenders || isMissingCommitTimeError(error)) throw error;
 			const reason = messageOf(error);
 			await leftOut({ what: 'shared-content', reason: 'not-followed', version: version.id, detail: reason });
 			logger.warn(

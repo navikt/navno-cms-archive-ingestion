@@ -104,6 +104,11 @@ const withVersionPublishedNow = (content: XpContent, contentId: string, locale: 
  * it would give the file a record that doesn't describe it. They differ when XP has written the link with the
  * fingerprint of another version of the file than the one that was fetched.
  *
+ * When XP lists a version of the file without the time of its commit, the function rejects with the error from
+ * `XpClient.content()`, and the file is not stored for that render. The replay of the page goes on, as for a file that
+ * XP fails for in another way: the bytes that are stored are checked against the fingerprint, and don't depend on the
+ * time of a commit. XP is asked again at the next render that links to the file.
+ *
  * @example
  * ```ts
  * const fetchFileAsOf = createVersionedFileFetcher({ xp, nodes });

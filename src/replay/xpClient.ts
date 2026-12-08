@@ -1,7 +1,7 @@
 // Calls the archive services of Enonic XP, and has the frontend render a version of a page.
 import pRetry, { AbortError } from 'p-retry';
 import { z } from 'zod';
-import { messageOf } from '../ingest.ts';
+import { messageOf, type Logger } from '../ingest.ts';
 
 /** The options of `createXpClient()`. */
 export type XpClientOptions = {
@@ -35,6 +35,12 @@ export type XpClientOptions = {
 	 * The clock. A version that XP has scheduled for a later time than this is not public yet.
 	 */
 	now?: () => Date;
+	/**
+	 * @default nothing is logged
+	 * Where the client logs each answer from XP that lists a version without the time of its commit, and the answer
+	 * after it that has the times
+	 */
+	logger?: Logger;
 };
 
 /**
@@ -74,8 +80,8 @@ export type XpVersion = {
 	locale: string;
 	/**
 	 * When the version became the published one, as `2026-11-03T08:00:00.000Z`: the form the archive writes every time
-	 * in. It is the time the version was published, or the time it was scheduled for when that is later. For a version
-	 * that XP sends no time of publishing for, it is the time the version was saved.
+	 * in. It is the time the version was published, or the time it was scheduled for when that is later. When the time
+	 * of its commit can't be the time it was published, it is the time the version was saved: see `createXpClient()`.
 	 */
 	publishedAt: string;
 	/** When the version was saved. It is the time that XP has as the `timestamp` of the version. */
@@ -135,6 +141,10 @@ export type XpClient = {
 	 * They are the render props of the version that was asked for only when `version.time` is before the time the next
 	 * version of the content was saved.
 	 *
+	 * Every version that XP lists has a commit, and XP sends the time of it. An answer that lists a version without that
+	 * time is a failed answer, and is asked for again like one. When no attempt gets the times, the method rejects with
+	 * an error that `isMissingCommitTimeError()` returns true for.
+	 *
 	 * @returns Undefined if XP has no such content or no such version
 	 */
 	content: (id: string, locale: string, version?: { id: string; time: string }) => Promise<XpContent | undefined>;
@@ -173,13 +183,23 @@ const contentSchema = z.object({
 			timestamp: z.string(),
 			unpublishedTime: z.string().optional(),
 			// XP sends the `publish.from` of the version as `publishFromTime`, and the time of its commit as
-			// `committedTime`. XP on a branch without `withCommittedTime()` sends no `committedTime`.
+			// `committedTime`. It sends no `committedTime` when it can't read the commit, and XP on a branch without
+			// `withCommittedTime()` sends none at all.
 			publishFromTime: z.string().nullish(),
 			committedTime: z.string().nullish(),
+			// The id of the commit. Only the error and the log for a version without the time of its commit use it.
+			commitId: z.string().nullish(),
 		})
 	),
 	publicPath: z.string().optional(),
 });
+
+// One version as XP's `content` service lists it
+type SentVersion = z.infer<typeof contentSchema>['versions'][number];
+
+// Whether XP sent the time of the commit of a version
+const hasCommitTime = (sent: SentVersion): sent is SentVersion & { committedTime: string } =>
+	typeof sent.committedTime === 'string' && sent.committedTime !== '';
 
 // Writes a time from XP in the form the archive writes every time in: ISO 8601 in UTC with three decimals. XP writes
 // a time with no, three, six or nine decimals. The archive compares times as strings, and that only compares the
@@ -210,7 +230,7 @@ type ListedVersion = {
 	locale: string;
 	savedAt: string;
 	// The time of the commit of the version. A publish makes a commit for the versions that it pushes to master.
-	committedAt?: string;
+	committedAt: string;
 	// The `publish.from` of the version
 	publishFrom?: string;
 	unpublishedAt?: string;
@@ -235,13 +255,12 @@ const earlierOf = (a: string | undefined, b: string | undefined) =>
 // Saved Monday 14:00, committed Monday 14:00, `publish.from` Friday 08:00  → published Friday 08:00
 // The second one, when the content was unpublished on the Wednesday        → `never-public`
 // The second one, when it is Wednesday now                                 → `not-public-yet`
-// Saved Monday 14:00, and XP sent no time of a commit                      → published Monday 14:00
 //
 // The time of a commit is used only when it can be the time the version was published: after the version was saved,
 // before the next version was saved, and before the content was unpublished. A publish pushes the version that was
 // saved last, so a version was not published after the next one was saved. XP gives a version the id of a later
 // commit when the version is committed again, and such a commit is not the publish of the version. For a commit that
-// is not used, and for a version without one, the version counts as pushed when it was saved.
+// is not used, the version counts as pushed when it was saved.
 //
 // A version was never public when the content was unpublished, or the next version was pushed, at or before the time
 // the version would have become the published one.
@@ -256,9 +275,7 @@ const datedVersions = (listed: ListedVersion[], now: string): Pick<XpContent, 'v
 		const unpublishedAfterSave = unpublishedAt !== undefined && unpublishedAt > savedAt ? unpublishedAt : undefined;
 		const savedNextOrUnpublishedAt = earlierOf(sorted[index + 1]?.savedAt, unpublishedAfterSave);
 		const isPublishOfVersion =
-			committedAt !== undefined &&
-			committedAt > savedAt &&
-			(savedNextOrUnpublishedAt === undefined || committedAt < savedNextOrUnpublishedAt);
+			committedAt > savedAt && (savedNextOrUnpublishedAt === undefined || committedAt < savedNextOrUnpublishedAt);
 		return { listedVersion, pushedAt: isPublishOfVersion ? committedAt : savedAt, unpublishedAfterSave };
 	});
 
@@ -339,6 +356,85 @@ const reasonIn = async (response: Response): Promise<string> => {
 	return line.length > MAX_REASON_LENGTH ? `${line.slice(0, MAX_REASON_LENGTH)}…` : line;
 };
 
+const SILENT_LOGGER: Logger = { info: () => {}, warn: () => {}, error: () => {} };
+
+// The most versions without the time of a commit that the error and a warning name
+const MAX_NAMED_VERSIONS = 3;
+
+// An answer from XP's `content` service that listed a version without the time of its commit
+type AnswerWithoutCommitTimes = {
+	// When the answer came, by the clock of the client
+	at: string;
+	// How many versions the answer listed
+	listed: number;
+	// The versions that had no time of a commit, newest first, as XP lists them
+	versions: SentVersion[];
+};
+
+// Returns the headers of an answer, for the log. They can show which server, or which cache, answered. `set-cookie` is
+// left out: a cookie can identify a session.
+//
+// The headers `content-type: application/json` and `set-cookie: JSESSIONID=1a2b` → `{ 'content-type': 'application/json' }`
+const headersOf = (response: Response): Record<string, string> =>
+	Object.fromEntries([...response.headers].filter(([header]) => header !== 'set-cookie'));
+
+// Names the first versions in a list of versions without the time of a commit, each with its commit, for the error.
+//
+// `namedVersions([{ versionId: 'v2', commitId: 'c2', timestamp: … }, { versionId: 'v1', timestamp: … }])`
+// → `'v2 (commit c2), v1 (no commit)'`
+const namedVersions = (versions: SentVersion[]): string => {
+	const named = versions
+		.slice(0, MAX_NAMED_VERSIONS)
+		.map(({ versionId, commitId }) => `${versionId} (${commitId ? `commit ${commitId}` : 'no commit'})`)
+		.join(', ');
+	const more = versions.length - MAX_NAMED_VERSIONS;
+	return more > 0 ? `${named}, and ${more} more` : named;
+};
+
+// The errors that `content()` has rejected with for answers that listed a version without the time of its commit
+const missingCommitTimeErrors = new WeakSet<Error>();
+
+/**
+ * Tells whether an error is the one that `XpClient.content()` rejects with when XP has listed a version without the
+ * time of its commit. The replay stops the page for such an error, also when it leaves out what XP fails for in other
+ * ways: without the time, the snapshots would get the wrong dates, and a later run can continue the page.
+ *
+ * @example
+ * ```ts
+ * // XP lists the versions of the page without `committedTime` in every answer
+ * const error = await xp.content('7135fcc5-e9f6-4c55-93d0-dcaba21c2beb', 'en').catch((error: unknown) => error);
+ * isMissingCommitTimeError(error); // true
+ *
+ * isMissingCommitTimeError(new Error("XP's content service answered 500 for 7135fcc5-…:en")); // false
+ * ```
+ */
+export const isMissingCommitTimeError = (error: unknown): boolean =>
+	error instanceof Error && missingCommitTimeErrors.has(error);
+
+// Makes the error that `content()` rejects with when it got answers that listed a version without the time of its
+// commit, and no answer with the times. `elsewhere` is what XP sent when it was asked for other content after that.
+// `lastAttempt` is the reason the last attempt failed, when that was not such an answer.
+//
+// `XP sent no time of the commit for 34 of the 34 versions in its answer for 7135fcc5-…:en, in 3 answers, from
+// 2026-12-08T13:40:01.123Z to 2026-12-08T13:40:06.456Z. Versions without it: a491e3bf-… (commit 4f3e…), …, and 31
+// more. XP sent the times for 0c1d…:no at 2026-12-08T13:39:58.000Z, and sends them for it now.`
+const missingCommitTimeError = (
+	name: string,
+	answers: { count: number; first: AnswerWithoutCommitTimes; last: AnswerWithoutCommitTimes },
+	elsewhere: string,
+	lastAttempt: string | undefined
+): Error => {
+	const { count, first, last } = answers;
+	const when = count === 1 ? `in 1 answer, at ${first.at}` : `in ${count} answers, from ${first.at} to ${last.at}`;
+	const error = new Error(
+		`XP sent no time of the commit for ${last.versions.length} of the ${last.listed} versions in its answer for ` +
+			`${name}, ${when}. Versions without it: ${namedVersions(last.versions)}. ${elsewhere}` +
+			(lastAttempt === undefined ? '' : ` The last attempt failed: ${lastAttempt}`)
+	);
+	missingCommitTimeErrors.add(error);
+	return error;
+};
+
 /**
  * Makes a client for the services that the replay uses: XP's `locales`, `nodeList`, `content` and `attachment`, and
  * the frontend's `/render-from-props`. Every request has the secret in its `secret` header.
@@ -348,6 +444,14 @@ const reasonIn = async (response: Response): Promise<string> => {
  *
  * Every time that the client returns is written as the archive writes it, with three decimals. A time that is sent to
  * XP is written in whole seconds, because XP reads no more of it.
+ *
+ * The dates in the archive are made from the time of the commit of each version, which XP's `content` service sends as
+ * `committedTime`. An answer that lists a version without it is a failed answer, as an answer of 500 is, and is asked
+ * for again. Each such answer is logged as a warning, with the versions, their commits and the headers of the answer.
+ * When no answer has the times, the client asks XP once for the content of the last answer that had them, to tell a
+ * problem with all of XP from a problem with some content. It then rejects with an error that has what it found, and
+ * that `isMissingCommitTimeError()` returns true for. On 2026-12-08, XP in dev had sent the times for a run during the
+ * night, and none for the same page that afternoon.
  *
  * `content()` returns the versions of the content in two lists. `versions` has the ones that have been the published
  * one, each with the time it became that as `publishedAt`: the time of the commit that published it, or its
@@ -388,11 +492,17 @@ export const createXpClient = ({
 	retries = 2,
 	retryDelay = 1000,
 	now = () => new Date(),
+	logger = SILENT_LOGGER,
 }: XpClientOptions): XpClient => {
 	// Runs one request, with the reading of its answer, until it resolves: at most `retries` more times after the
-	// first. The answer is read inside the attempt, so an answer that is cut short is asked for again.
-	const withRetries = <Result>(attempt: () => Promise<Result>): Promise<Result> =>
+	// first. The answer is read inside the attempt, so an answer that is cut short is asked for again. The attempt gets
+	// its number, which is 1 for the first.
+	const withRetries = <Result>(attempt: (attemptNumber: number) => Promise<Result>): Promise<Result> =>
 		pRetry(attempt, { retries, factor: 4, minTimeout: retryDelay });
+
+	// The content of the last answer from the `content` service that listed versions, each with the time of its commit,
+	// and when that answer came
+	let lastWithCommitTimes: { id: string; locale: string; at: string } | undefined;
 
 	// Sends one request, and returns the answer if it is 2xx or 404. 404 is an answer and not a failure: XP has no
 	// such content.
@@ -448,6 +558,32 @@ export const createXpClient = ({
 			return response.json();
 		});
 
+	// Asks XP once for the content of the last answer that had the time of every commit, and returns what XP sent, as a
+	// sentence for the error about content that XP sent no times for. When XP sends the times for the other content, it
+	// has stopped sending them for some content only.
+	//
+	// `XP sent the times for 0c1d…:no at 2026-12-08T13:39:58.000Z, and sends them for it now.`
+	const askElsewhere = async (): Promise<string> => {
+		const elsewhere = lastWithCommitTimes;
+		if (!elsewhere) return 'No answer in this run has had the times of the commits.';
+
+		const name = `${elsewhere.id}:${elsewhere.locale}`;
+		const before = `XP sent the times for ${name} at ${elsewhere.at}`;
+		try {
+			const response = await callService('content', { id: elsewhere.id, locale: elsewhere.locale }, name);
+			if (response.status === 404) await response.body?.cancel();
+			const answer = response.status === 404 ? undefined : contentSchema.safeParse(await response.json()).data;
+			if (!answer) return `${before}, and sent no list of versions for it now.`;
+
+			const without = answer.versions.filter((sent) => !hasCommitTime(sent)).length;
+			return without === 0
+				? `${before}, and sends them for it now.`
+				: `${before}, and now sends none for ${without} of its ${answer.versions.length} versions.`;
+		} catch (error) {
+			return `${before}, and failed when it was asked for it now: ${messageOf(error)}`;
+		}
+	};
+
 	return {
 		locales: async () => {
 			const answer = localesSchema.safeParse(await fetchJson('locales', {}, 'the list of locales'));
@@ -479,16 +615,69 @@ export const createXpClient = ({
 
 		content: async (id, locale, version) => {
 			const name = version ? `${id}:${locale}:${version.id}` : `${id}:${locale}`;
-			const body = await fetchJson(
-				'content',
-				{ id, locale, versionId: version?.id, time: version ? toXpTime(version.time) : undefined },
-				name
-			);
-			if (body === undefined) return undefined;
+			const params = { id, locale, versionId: version?.id, time: version ? toXpTime(version.time) : undefined };
+			// The answers that listed a version without the time of its commit, in the order they came
+			const answersWithout: AnswerWithoutCommitTimes[] = [];
+			// Whether the last attempt got such an answer. When it failed in another way, the error has that reason too.
+			let lastAttemptLackedTimes = false;
 
-			const answer = contentSchema.safeParse(body);
-			if (!answer.success) throw new Error(`XP answered something that isn't content for ${name}`);
-			const { contentRaw, contentRenderProps, versions, publicPath } = answer.data;
+			const attempt = async (attemptNumber: number) => {
+				lastAttemptLackedTimes = false;
+				const response = await callService('content', params, name);
+				if (response.status === 404) {
+					await response.body?.cancel();
+					return undefined;
+				}
+				const answer = contentSchema.safeParse(await response.json());
+				if (!answer.success) throw new AbortError(`XP answered something that isn't content for ${name}`);
+
+				const { versions } = answer.data;
+				if (!versions.every(hasCommitTime)) {
+					const without = versions.filter((sent) => !hasCommitTime(sent));
+					answersWithout.push({ at: now().toISOString(), listed: versions.length, versions: without });
+					lastAttemptLackedTimes = true;
+					logger.warn('XP listed versions without the time of their commit', {
+						content: name,
+						attempt: attemptNumber,
+						listed: versions.length,
+						withoutCommitTime: without.length,
+						versions: without.slice(0, MAX_NAMED_VERSIONS).map(({ versionId, commitId, timestamp }) => ({
+							version: versionId,
+							commit: commitId ?? null,
+							savedAt: timestamp,
+						})),
+						headers: headersOf(response),
+					});
+					throw new Error(`XP listed versions without the time of their commit for ${name}`);
+				}
+
+				if (answersWithout.length > 0) {
+					logger.warn('XP sent the time of every commit when it was asked again', {
+						content: name,
+						attempt: attemptNumber,
+					});
+				}
+				// An answer without versions doesn't show that XP sends the times
+				if (versions.length > 0) lastWithCommitTimes = { id, locale, at: now().toISOString() };
+				return { ...answer.data, versions };
+			};
+
+			let answer: Awaited<ReturnType<typeof attempt>>;
+			try {
+				answer = await withRetries(attempt);
+			} catch (error) {
+				const [first] = answersWithout;
+				const last = answersWithout.at(-1);
+				if (!first || !last) throw error;
+				throw missingCommitTimeError(
+					name,
+					{ count: answersWithout.length, first, last },
+					await askElsewhere(),
+					lastAttemptLackedTimes ? undefined : messageOf(error)
+				);
+			}
+			if (answer === undefined) return undefined;
+			const { contentRaw, contentRenderProps, versions, publicPath } = answer;
 
 			const listed = versions.map((sent) => {
 				const listedVersion: ListedVersion = {
@@ -496,8 +685,8 @@ export const createXpClient = ({
 					contentId: sent.nodeId ?? id,
 					locale: sent.locale ?? locale,
 					savedAt: toArchiveTime(sent.timestamp, name),
+					committedAt: toArchiveTime(sent.committedTime, name),
 				};
-				if (sent.committedTime) listedVersion.committedAt = toArchiveTime(sent.committedTime, name);
 				if (sent.publishFromTime) listedVersion.publishFrom = toArchiveTime(sent.publishFromTime, name);
 				if (sent.unpublishedTime) listedVersion.unpublishedAt = toArchiveTime(sent.unpublishedTime, name);
 				return listedVersion;

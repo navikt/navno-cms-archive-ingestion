@@ -2136,3 +2136,88 @@ describe('the audit of what is left out of a page', () => {
 		assert.equal(history(KEY).length, 1);
 	});
 });
+
+// Found by the full run in dev on 2026-12-08: XP in dev sent the time of each commit during the night, and none for the
+// same page the afternoon after. Without the time, a version that was published later than it was saved got the time
+// it was saved.
+describe('an answer from XP that lists a version without the time of its commit', () => {
+	test('stops the replay of the page before anything is stored, also with skipFailedRenders, with the error in the audit', async () => {
+		const { replay, xp, history, pageLines, leftOut, lines } = setUp([threeVersions()]);
+		xp.omitCommitTimes(`content?id=${PAGE}&locale=no`);
+
+		const report = await replay({ skipFailedRenders: true });
+
+		assert.deepEqual(history(KEY), []);
+		assert.equal(report.failed, 1);
+		assert.deepEqual(leftOut(), []);
+		assert.equal(pageLines()[0]?.outcome, 'stopped');
+		assert.match(
+			String(pageLines()[0]?.detail),
+			new RegExp(
+				`^XP sent no time of the commit for 3 of the 3 versions in its answer for ${PAGE}:no, in 1 answer, at \\S+\\. ` +
+					'Versions without it: v3 \\(commit commit-v3\\), v2 \\(commit commit-v2\\), v1 \\(commit commit-v1\\)\\. ' +
+					'No answer in this run has had the times of the commits\\.$'
+			)
+		);
+		assert.deepEqual(
+			lines.filter(({ level }) => level === 'warn').map(({ message }) => message),
+			['XP listed versions without the time of their commit']
+		);
+	});
+
+	test('stops the replay of the page at the version that it is an answer for, also with skipFailedRenders', async () => {
+		const { replay, xp, history, pageLines, leftOut } = setUp([threeVersions()]);
+		xp.omitCommitTimes('versionId=v2');
+
+		const report = await replay({ skipFailedRenders: true });
+
+		// The version before it is stored, and a later run continues after it
+		assert.deepEqual(
+			history(KEY).map(({ capturedAt }) => capturedAt),
+			[JANUARY]
+		);
+		assert.equal(report.failed, 1);
+		assert.equal(report.skipped, 0);
+		assert.deepEqual(leftOut(), []);
+		// XP was asked for the page without a version then, and sent the times for it
+		assert.match(
+			String(pageLines()[0]?.detail),
+			new RegExp(
+				`in its answer for ${PAGE}:no:v2, .* XP sent the times for ${PAGE}:no at \\S+, and sends them for it now\\.$`
+			)
+		);
+	});
+
+	test('stops the replay of the page when it is for shared content that the page uses, also with skipFailedRenders', async () => {
+		const { replay, xp, history, pageLines, leftOut } = setUp([pageWithContactBox, contactBox]);
+		xp.omitCommitTimes(`id=${FRAGMENT}`);
+
+		const report = await replay({ skipFailedRenders: true });
+
+		assert.deepEqual(history(KEY), []);
+		assert.equal(report.failed, 1);
+		// No line for shared content that XP failed for: the page is replayed again by a later run
+		assert.deepEqual(leftOut(), []);
+		assert.match(String(pageLines()[0]?.detail), new RegExp(`in its answer for ${FRAGMENT}:no, `));
+	});
+
+	test('only leaves out the file, with the error in the audit, when it is for a file that the page links to', async () => {
+		const { replay, xp, history, leftOut, sink } = setUp(pageWithAFile());
+		xp.omitCommitTimes(`id=${FILE}`);
+
+		const report = await replay();
+
+		assert.equal(history(KEY).length, 1);
+		assert.equal(report.failed, 0);
+		assert.equal(report.filesMissing, 1);
+		assert.equal(sink.files.size, 0);
+		assert.deepEqual(
+			leftOut().map(({ what, reason }) => ({ what, reason })),
+			[{ what: 'file', reason: 'not-stored' }]
+		);
+		assert.match(
+			String(leftOut()[0]?.detail),
+			new RegExp(`^XP sent no time of the commit for 1 of the 1 versions in its answer for ${FILE}:no, `)
+		);
+	});
+});

@@ -2,9 +2,10 @@
 /* oxlint-disable typescript/no-floating-promises */
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { createXpClient } from '../../src/replay/xpClient.ts';
+import { createXpClient, isMissingCommitTimeError, type XpClientOptions } from '../../src/replay/xpClient.ts';
 import { fakeFetch, type Answer, type Call, type Route } from '../ingest/fakes.ts';
-import { fakeXp, FRAGMENT, PAGE, PAGE_TYPE, RENDER, SECRET, XP } from './fakeXp.ts';
+import { fakeXp, FRAGMENT, OTHER_PAGE, PAGE, PAGE_TYPE, RENDER, SECRET, XP } from './fakeXp.ts';
+import { replayLogger } from './setUp.ts';
 
 const SERVICES = `${XP}/_/service/no.nav.navno/externalArchive`;
 
@@ -23,11 +24,19 @@ const sent = (call: Call | undefined) => {
 };
 
 // A client for a table of URLs and their answers. A request that fails is sent again at once.
-const clientFor = (routes: Record<string, Route>, retries = 0) => {
+const clientFor = (routes: Record<string, Route>, retries = 0, options: Partial<XpClientOptions> = {}) => {
 	const web = fakeFetch(routes);
 	return {
 		...web,
-		client: createXpClient({ origin: XP, renderUrl: RENDER, secret: SECRET, fetch: web.fetch, retries, retryDelay: 0 }),
+		client: createXpClient({
+			origin: XP,
+			renderUrl: RENDER,
+			secret: SECRET,
+			fetch: web.fetch,
+			retries,
+			retryDelay: 0,
+			...options,
+		}),
 	};
 };
 
@@ -35,12 +44,19 @@ const content = {
 	contentRaw: { _id: PAGE, _versionKey: 'v2', data: {} },
 	contentRenderProps: { _id: PAGE, type: PAGE_TYPE, data: { text: 'Innhold' } },
 	versions: [
-		{ versionId: 'v2', nodeId: PAGE, locale: 'no', timestamp: '2026-11-03T15:07:37.045790143Z' },
+		{
+			versionId: 'v2',
+			nodeId: PAGE,
+			locale: 'no',
+			timestamp: '2026-11-03T15:07:37.045790143Z',
+			committedTime: '2026-11-03T15:07:37.045790143Z',
+		},
 		{
 			versionId: 'v1',
 			nodeId: 'gammel-id',
 			locale: 'en',
 			timestamp: '2024-03-01T12:00:00Z',
+			committedTime: '2024-03-01T12:00:00Z',
 			unpublishedTime: '2024-06-01T08:30:00.5Z',
 		},
 	],
@@ -181,7 +197,7 @@ describe('fetching content', () => {
 		const { client } = clientFor({
 			[`${SERVICES}/content?id=${PAGE}&locale=nn`]: json({
 				contentRaw: {},
-				versions: [{ versionId: 'v1', timestamp: '2026-01-01T00:00:00Z' }],
+				versions: [{ versionId: 'v1', timestamp: '2026-01-01T00:00:00Z', committedTime: '2026-01-01T00:00:00Z' }],
 			}),
 		});
 
@@ -227,18 +243,22 @@ describe('fetching content', () => {
 		assert.deepEqual((await client.content(FRAGMENT, 'no'))?.renderProps, { data: { title: 'Uten liste' } });
 	});
 
-	test('rejects when the answer is not content, or has a version with a time that cannot be read', async () => {
-		const { client } = clientFor({
-			[`${SERVICES}/content?id=${PAGE}&locale=no`]: json({ versions: 'ingen' }),
-			[`${SERVICES}/content?id=${FRAGMENT}&locale=no`]: json({
-				contentRaw: {},
-				versions: [{ versionId: 'v1', timestamp: 'i går' }],
-			}),
-		});
+	test('rejects when the answer is not content, without asking again, or has a version with a time that cannot be read', async () => {
+		const { client, requestsTo } = clientFor(
+			{
+				[`${SERVICES}/content?id=${PAGE}&locale=no`]: json({ versions: 'ingen' }),
+				[`${SERVICES}/content?id=${FRAGMENT}&locale=no`]: json({
+					contentRaw: {},
+					versions: [{ versionId: 'v1', timestamp: 'i går', committedTime: '2026-01-01T00:00:00Z' }],
+				}),
+			},
+			2
+		);
 
 		await assert.rejects(client.content(PAGE, 'no'), {
 			message: `XP answered something that isn't content for ${PAGE}:no`,
 		});
+		assert.equal(requestsTo(`${SERVICES}/content?id=${PAGE}&locale=no`), 1);
 		await assert.rejects(client.content(FRAGMENT, 'no'), {
 			message: `XP sent a time that can't be read for ${FRAGMENT}:no: i går`,
 		});
@@ -253,9 +273,13 @@ const FRIDAY = '2026-06-05T08:00:00Z';
 const SATURDAY = '2026-06-06T10:00:00Z';
 
 // What the client makes of a list of versions as XP sends them: the versions that have been the published one, each
-// as its id and the time it became that, and the others, each as its id and the reason.
+// as its id and the time it became that, and the others, each as its id and the reason. A version that is given no
+// `committedTime` gets the time it was saved, as a version that was published when it was saved has.
 const dated = async (listed: Record<string, string | null>[], now?: () => Date) => {
-	const web = fakeFetch({ [`${SERVICES}/content?id=${PAGE}&locale=no`]: json({ contentRaw: {}, versions: listed }) });
+	const versions = listed.map((version) =>
+		'committedTime' in version ? version : { ...version, committedTime: version.timestamp ?? null }
+	);
+	const web = fakeFetch({ [`${SERVICES}/content?id=${PAGE}&locale=no`]: json({ contentRaw: {}, versions }) });
 	const client = createXpClient({
 		origin: XP,
 		renderUrl: RENDER,
@@ -319,13 +343,10 @@ describe('the time a version became the published one', () => {
 		);
 	});
 
-	test('is the time it was saved when XP sends no commit, or null for it and for publish.from', async () => {
+	test('is the time of its commit when XP sends null for its publish.from', async () => {
 		assert.deepEqual(
-			await dated([
-				{ versionId: 'v2', timestamp: TUESDAY, committedTime: null, publishFromTime: null },
-				{ versionId: 'v1', timestamp: MONDAY, publishFromTime: '2026-01-01T00:00:00Z' },
-			]),
-			{ published: ['v1 2026-06-01T14:00:00.000Z', 'v2 2026-06-02T09:00:00.000Z'], notPublic: [] }
+			await dated([{ versionId: 'v1', timestamp: MONDAY, committedTime: TUESDAY, publishFromTime: null }]),
+			{ published: ['v1 2026-06-02T09:00:00.000Z'], notPublic: [] }
 		);
 	});
 
@@ -383,7 +404,15 @@ describe('a version that has never been the published one', () => {
 		const { client } = clientFor({
 			[`${SERVICES}/content?id=${PAGE}&locale=no`]: json({
 				contentRaw: {},
-				versions: [{ versionId: 'v1', timestamp: MONDAY, publishFromTime: FRIDAY, unpublishedTime: WEDNESDAY }],
+				versions: [
+					{
+						versionId: 'v1',
+						timestamp: MONDAY,
+						committedTime: MONDAY,
+						publishFromTime: FRIDAY,
+						unpublishedTime: WEDNESDAY,
+					},
+				],
 			}),
 		});
 
@@ -489,6 +518,323 @@ describe('a version that has never been the published one', () => {
 			),
 			{ published: ['v1 2026-06-01T14:00:00.000Z'], notPublic: ['v2 never-public', 'v3 not-public-yet'] }
 		);
+	});
+});
+
+// The time the clock of the tests below gives: 13:40 on 8 December 2026
+const AT = '2026-12-08T13:40:00.000Z';
+const clockAtAT = () => new Date(AT);
+
+// A clock that gives AT the first time it is read, and one second later each time after that
+const ticking = () => {
+	let reads = 0;
+	return () => {
+		reads += 1;
+		return new Date(Date.parse(AT) + (reads - 1) * 1000);
+	};
+};
+
+const PAGE_URL = `${SERVICES}/content?id=${PAGE}&locale=no`;
+const FRAGMENT_URL = `${SERVICES}/content?id=${FRAGMENT}&locale=no`;
+
+// An answer that lists one version as XP in dev listed the versions of a page on 2026-12-08: with the id of its
+// commit, and with null as the time of the commit
+const oneWithoutCommitTime = json({
+	contentRaw: {},
+	versions: [{ versionId: 'v1', commitId: 'c1', timestamp: '2026-01-01T00:00:00Z', committedTime: null }],
+});
+
+// An answer for the fragment that lists two versions. The first has the time of its commit, and the second has
+// `secondCommittedTime`.
+const fragmentVersions = (secondCommittedTime: string | null) =>
+	json({
+		contentRaw: {},
+		versions: [
+			{ versionId: 'f2', commitId: 'c-f2', timestamp: '2026-02-01T00:00:00Z', committedTime: secondCommittedTime },
+			{ versionId: 'f1', commitId: 'c-f1', timestamp: '2026-01-01T00:00:00Z', committedTime: '2026-01-01T00:00:00Z' },
+		],
+	});
+const fragmentWithCommitTimes = fragmentVersions('2026-02-01T00:00:00Z');
+
+// The error that a promise rejects with
+const rejectionOf = async (promise: Promise<unknown>): Promise<Error> => {
+	const error = await promise.then(
+		() => undefined,
+		(rejected: unknown) => rejected
+	);
+	assert.ok(error instanceof Error, 'The promise did not reject with an error');
+	return error;
+};
+
+describe('an answer that lists a version without the time of its commit', () => {
+	test('makes the client reject with an error that names the versions and their commits', async () => {
+		const { client } = clientFor(
+			{
+				[PAGE_URL]: json({
+					contentRaw: {},
+					versions: [
+						{
+							versionId: 'v4',
+							commitId: 'c4',
+							timestamp: '2026-04-01T00:00:00Z',
+							committedTime: '2026-04-01T00:00:00Z',
+						},
+						{ versionId: 'v3', commitId: 'c3', timestamp: '2026-03-01T00:00:00Z', committedTime: null },
+						{ versionId: 'v2', commitId: 'c2', timestamp: '2026-02-01T00:00:00Z', committedTime: '' },
+						// Without the id of a commit too
+						{ versionId: 'v1', timestamp: '2026-01-01T00:00:00Z' },
+					],
+				}),
+			},
+			0,
+			{ now: clockAtAT }
+		);
+
+		const error = await rejectionOf(client.content(PAGE, 'no'));
+
+		assert.equal(
+			error.message,
+			`XP sent no time of the commit for 3 of the 4 versions in its answer for ${PAGE}:no, in 1 answer, at ${AT}. ` +
+				'Versions without it: v3 (commit c3), v2 (commit c2), v1 (no commit). ' +
+				'No answer in this run has had the times of the commits.'
+		);
+		assert.equal(isMissingCommitTimeError(error), true);
+	});
+
+	test('makes an error about the last such answer, when the answers differ', async () => {
+		const answers = [
+			oneWithoutCommitTime,
+			json({
+				contentRaw: {},
+				versions: [
+					{ versionId: 'v2', commitId: 'c2', timestamp: '2026-02-01T00:00:00Z', committedTime: null },
+					{ versionId: 'v1', commitId: 'c1', timestamp: '2026-01-01T00:00:00Z', committedTime: null },
+				],
+			}),
+		];
+		const { client } = clientFor({ [PAGE_URL]: () => answers.shift() ?? { status: 404 } }, 1, { now: clockAtAT });
+
+		const error = await rejectionOf(client.content(PAGE, 'no'));
+
+		assert.ok(
+			error.message.startsWith(
+				`XP sent no time of the commit for 2 of the 2 versions in its answer for ${PAGE}:no, in 2 answers, from ${AT} ` +
+					`to ${AT}. Versions without it: v2 (commit c2), v1 (commit c1). `
+			)
+		);
+	});
+
+	test('makes an error that isMissingCommitTimeError() tells from other errors, also from one with the same message', async () => {
+		const { client } = clientFor({ [PAGE_URL]: oneWithoutCommitTime, [FRAGMENT_URL]: { status: 502 } });
+
+		const error = await rejectionOf(client.content(PAGE, 'no'));
+		const otherError = await rejectionOf(client.content(FRAGMENT, 'no'));
+
+		assert.equal(isMissingCommitTimeError(error), true);
+		assert.equal(isMissingCommitTimeError(otherError), false);
+		assert.equal(isMissingCommitTimeError(new Error(error.message)), false);
+		assert.equal(isMissingCommitTimeError(error.message), false);
+	});
+
+	test('is asked for again, and each such answer is logged with three of its versions, their commits and its headers without cookies', async () => {
+		const { logger, lines } = replayLogger();
+		const { client, requestsTo } = clientFor(
+			{
+				[PAGE_URL]: {
+					body: JSON.stringify({
+						contentRaw: {},
+						versions: [
+							{ versionId: 'v4', commitId: 'c4', timestamp: '2026-04-01T00:00:00Z', committedTime: null },
+							{ versionId: 'v3', commitId: 'c3', timestamp: '2026-03-01T00:00:00Z', committedTime: null },
+							{ versionId: 'v2', timestamp: '2026-02-01T00:00:00Z', committedTime: null },
+							{ versionId: 'v1', commitId: 'c1', timestamp: '2026-01-01T00:00:00Z', committedTime: null },
+						],
+					}),
+					headers: { 'content-type': 'application/json', 'x-served-by': 'xp-1', 'set-cookie': 'JSESSIONID=1a2b' },
+				},
+			},
+			1,
+			{ logger, now: ticking() }
+		);
+
+		const error = await rejectionOf(client.content(PAGE, 'no'));
+
+		assert.equal(requestsTo(PAGE_URL), 2);
+		const logged = {
+			content: `${PAGE}:no`,
+			listed: 4,
+			withoutCommitTime: 4,
+			versions: [
+				{ version: 'v4', commit: 'c4', savedAt: '2026-04-01T00:00:00Z' },
+				{ version: 'v3', commit: 'c3', savedAt: '2026-03-01T00:00:00Z' },
+				{ version: 'v2', commit: null, savedAt: '2026-02-01T00:00:00Z' },
+			],
+			headers: { 'content-type': 'application/json', 'x-served-by': 'xp-1' },
+		};
+		assert.deepEqual(lines, [
+			{
+				level: 'warn',
+				message: 'XP listed versions without the time of their commit',
+				details: [{ ...logged, attempt: 1 }],
+			},
+			{
+				level: 'warn',
+				message: 'XP listed versions without the time of their commit',
+				details: [{ ...logged, attempt: 2 }],
+			},
+		]);
+		assert.equal(
+			error.message,
+			`XP sent no time of the commit for 4 of the 4 versions in its answer for ${PAGE}:no, in 2 answers, from ` +
+				'2026-12-08T13:40:00.000Z to 2026-12-08T13:40:01.000Z. Versions without it: v4 (commit c4), v3 (commit c3), ' +
+				'v2 (no commit), and 1 more. No answer in this run has had the times of the commits.'
+		);
+	});
+
+	test('is asked for again, and the versions are returned with their times when the next answer has them, with a warning', async () => {
+		const { logger, lines } = replayLogger();
+		const answers = [
+			oneWithoutCommitTime,
+			json({
+				contentRaw: {},
+				versions: [
+					{ versionId: 'v1', commitId: 'c1', timestamp: '2026-01-01T00:00:00Z', committedTime: '2026-01-02T09:00:00Z' },
+				],
+			}),
+		];
+		const { client } = clientFor({ [PAGE_URL]: () => answers.shift() ?? { status: 404 } }, 1, { logger });
+
+		const answer = await client.content(PAGE, 'no');
+
+		assert.deepEqual(
+			answer?.versions.map(({ id, publishedAt }) => `${id} ${publishedAt}`),
+			['v1 2026-01-02T09:00:00.000Z']
+		);
+		assert.deepEqual(
+			lines.map(({ message }) => message),
+			[
+				'XP listed versions without the time of their commit',
+				'XP sent the time of every commit when it was asked again',
+			]
+		);
+		assert.deepEqual(lines[1]?.details, [{ content: `${PAGE}:no`, attempt: 2 }]);
+	});
+
+	test('is the only kind of answer that is logged: content with the time of every commit logs nothing', async () => {
+		const { logger, lines } = replayLogger();
+		const { client } = clientFor({ [FRAGMENT_URL]: fragmentWithCommitTimes }, 1, { logger });
+
+		await client.content(FRAGMENT, 'no');
+
+		assert.deepEqual(lines, []);
+	});
+
+	test('makes an error with the reason the last attempt failed, when that attempt failed in another way', async () => {
+		const answers: Answer[] = [oneWithoutCommitTime, { status: 500 }];
+		const { client } = clientFor({ [PAGE_URL]: () => answers.shift() ?? { status: 404 } }, 1, { now: clockAtAT });
+
+		const error = await rejectionOf(client.content(PAGE, 'no'));
+
+		assert.equal(
+			error.message,
+			`XP sent no time of the commit for 1 of the 1 versions in its answer for ${PAGE}:no, in 1 answer, at ${AT}. ` +
+				'Versions without it: v1 (commit c1). No answer in this run has had the times of the commits. ' +
+				`The last attempt failed: XP's content service answered 500 for ${PAGE}:no`
+		);
+		assert.equal(isMissingCommitTimeError(error), true);
+	});
+
+	test('is the same for an answer for a version as of a time', async () => {
+		const { client } = clientFor({ [`${PAGE_URL}&versionId=v1&time=2026-02-01T00%3A00%3A00Z`]: oneWithoutCommitTime });
+
+		const error = await rejectionOf(client.content(PAGE, 'no', { id: 'v1', time: '2026-02-01T00:00:00.000Z' }));
+
+		assert.ok(
+			error.message.startsWith(
+				`XP sent no time of the commit for 1 of the 1 versions in its answer for ${PAGE}:no:v1, `
+			)
+		);
+		assert.equal(isMissingCommitTimeError(error), true);
+	});
+});
+
+// Asks for the fragment, whose first answer has the time of every commit, and then for the page, whose answers
+// have none. `fragmentNow` is what XP answers when the client asks for the fragment again. Returns the end of the
+// error, which is what XP sent for the fragment then, and how many times the fragment was asked for.
+const errorAfter = async (fragmentNow: Answer) => {
+	const answers = [fragmentWithCommitTimes, fragmentNow];
+	const { client, requestsTo } = clientFor(
+		{ [FRAGMENT_URL]: () => answers.shift() ?? { status: 404 }, [PAGE_URL]: oneWithoutCommitTime },
+		2,
+		{ now: clockAtAT }
+	);
+	await client.content(FRAGMENT, 'no');
+	const error = await rejectionOf(client.content(PAGE, 'no'));
+	return { end: error.message.split('Versions without it: v1 (commit c1). ')[1], asked: requestsTo(FRAGMENT_URL) };
+};
+
+describe('the end of the error for an answer without the time of a commit', () => {
+	test('is that XP sends the times now for the content of the last answer that had them, when it does', async () => {
+		assert.deepEqual(await errorAfter(fragmentWithCommitTimes), {
+			end: `XP sent the times for ${FRAGMENT}:no at ${AT}, and sends them for it now.`,
+			asked: 2,
+		});
+	});
+
+	test('is for how many versions of that content XP sends no time of a commit now, when it sends none for some', async () => {
+		assert.deepEqual(await errorAfter(fragmentVersions(null)), {
+			end: `XP sent the times for ${FRAGMENT}:no at ${AT}, and now sends none for 1 of its 2 versions.`,
+			asked: 2,
+		});
+	});
+
+	test('is that XP sent no list of versions for that content, when it answers 404 or with something that is not content', async () => {
+		const end = `XP sent the times for ${FRAGMENT}:no at ${AT}, and sent no list of versions for it now.`;
+
+		assert.deepEqual(await errorAfter({ status: 404 }), { end, asked: 2 });
+		assert.deepEqual(await errorAfter(json({ versions: 'ingen' })), { end, asked: 2 });
+	});
+
+	test('is how the request for that content failed, when it failed, and the request is sent once', async () => {
+		assert.deepEqual(await errorAfter({ status: 500 }), {
+			end:
+				`XP sent the times for ${FRAGMENT}:no at ${AT}, and failed when it was asked for it now: ` +
+				`XP's content service answered 500 for ${FRAGMENT}:no`,
+			asked: 2,
+		});
+	});
+
+	test('is about the content of the last answer that had the times', async () => {
+		const { client, requestsTo } = clientFor(
+			{
+				[FRAGMENT_URL]: fragmentWithCommitTimes,
+				[`${SERVICES}/content?id=${OTHER_PAGE}&locale=en`]: fragmentWithCommitTimes,
+				[PAGE_URL]: oneWithoutCommitTime,
+			},
+			0,
+			{ now: clockAtAT }
+		);
+		await client.content(FRAGMENT, 'no');
+		await client.content(OTHER_PAGE, 'en');
+
+		const error = await rejectionOf(client.content(PAGE, 'no'));
+
+		assert.ok(error.message.endsWith(`XP sent the times for ${OTHER_PAGE}:en at ${AT}, and sends them for it now.`));
+		assert.equal(requestsTo(`${SERVICES}/content?id=${OTHER_PAGE}&locale=en`), 2);
+		assert.equal(requestsTo(FRAGMENT_URL), 1);
+	});
+
+	test('is that no answer had the times, when the answers before it listed no versions', async () => {
+		const { client, requestsTo } = clientFor({
+			[FRAGMENT_URL]: json({ contentRaw: {}, versions: [] }),
+			[PAGE_URL]: oneWithoutCommitTime,
+		});
+		await client.content(FRAGMENT, 'no');
+
+		const error = await rejectionOf(client.content(PAGE, 'no'));
+
+		assert.ok(error.message.endsWith('No answer in this run has had the times of the commits.'));
+		assert.equal(requestsTo(FRAGMENT_URL), 1);
 	});
 });
 

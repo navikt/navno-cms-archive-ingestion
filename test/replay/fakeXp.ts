@@ -27,10 +27,11 @@ export type FakeVersion = {
 	/** When the content was unpublished after this version */
 	unpublishedTime?: string;
 	/**
-	 * The time of the commit that published the version, when it was published later than it was saved. XP lists it as
-	 * `committedTime`.
+	 * The time of the commit that published the version. XP lists it as `committedTime`. When it is not given, it is the
+	 * time the version was saved, as for a version that was published when it was saved. Null for a version that XP
+	 * lists without it.
 	 */
-	committedTime?: string;
+	committedTime?: string | null;
 	/** The `publish.from` of the version, when it was scheduled for a later time. XP lists it as `publishFromTime`. */
 	publishFrom?: string;
 	/**
@@ -103,8 +104,9 @@ const sha1 = (text: string) => createHash('sha1').update(text).digest('hex');
  * - `content` lists the versions newest first, and returns a version with what it uses as it was at `time`. It reads
  *   times in whole seconds.
  * - `content` lists every version that it is given, also one that was never public: the fake leaves no version out
- *   for its times. A version has the `committedTime` and the `publishFromTime` that the test gave it. A version that
- *   the test marks `unlisted` is left out of the list, and is still the raw content when it is the latest.
+ *   for its times. A version has a `commitId`, and the `committedTime` that the test gave it, or the time it was saved
+ *   when the test gave none. It has the `publishFromTime` that the test gave it. A version that the test marks
+ *   `unlisted` is left out of the list, and is still the raw content when it is the latest.
  * - Without `versionId`, `content` answers with the latest version as the raw content, with the time it was saved as
  *   `_ts` and its `publish.from`.
  * - `content` picks content for a time by the time each version was saved, and not by the time it was published. That
@@ -163,6 +165,9 @@ export const fakeXp = (
 	let mostInFlight = 0;
 	// The answers to give instead of the usual ones: for the next `times` requests whose URL has `urlPart` in it
 	const failures: { urlPart: string; status: number; times: number }[] = [];
+	// The answers from `content` that list their versions without `committedTime`: the next `times` answers for a URL
+	// that has `urlPart` in it
+	const omissions: { urlPart: string; times: number }[] = [];
 
 	const localesOf = (content: FakeContent) => content.locales ?? ['no'];
 	const allLocales = () => locales ?? [...new Set(['no', ...contents.flatMap(localesOf)])];
@@ -194,7 +199,7 @@ export const fakeXp = (
 				return version ? withContentAt(version.html ?? '', time) : '';
 			});
 
-	const answerContent = (params: URLSearchParams): Response => {
+	const answerContent = (params: URLSearchParams, withoutCommitTimes: boolean): Response => {
 		const id = params.get('id') ?? '';
 		const locale = params.get('locale') ?? '';
 		const versionId = params.get('versionId');
@@ -251,9 +256,11 @@ export const fakeXp = (
 						nodeId: candidate.nodeId ?? content.id,
 						locale: candidate.locale ?? locale,
 						timestamp: candidate.time,
+						commitId: `commit-${candidate.id}`,
 					};
+					const committedTime = candidate.committedTime === undefined ? candidate.time : candidate.committedTime;
 					if (candidate.unpublishedTime) listedVersion.unpublishedTime = candidate.unpublishedTime;
-					if (candidate.committedTime) listedVersion.committedTime = candidate.committedTime;
+					if (committedTime !== null && !withoutCommitTimes) listedVersion.committedTime = committedTime;
 					if (candidate.publishFrom) listedVersion.publishFromTime = candidate.publishFrom;
 					return listedVersion;
 				})
@@ -329,7 +336,11 @@ export const fakeXp = (
 		if (isFrontend) return answerRender(body);
 		if (to === 'locales') return json({ locales: allLocales() });
 		if (to === 'nodeList') return answerNodeList(url.searchParams);
-		if (to === 'content') return answerContent(url.searchParams);
+		if (to === 'content') {
+			const omission = omissions.find((candidate) => candidate.times > 0 && url.href.includes(candidate.urlPart));
+			if (omission) omission.times -= 1;
+			return answerContent(url.searchParams, omission !== undefined);
+		}
 		if (to === 'attachment') return answerAttachment(url.searchParams);
 		return json({}, 404);
 	};
@@ -369,9 +380,20 @@ export const fakeXp = (
 		fail: (urlPart: string, status: number, times = Infinity) => {
 			failures.push({ urlPart, status, times });
 		},
+		/**
+		 * Makes the next answers from `content` whose URL has `urlPart` in it list their versions without
+		 * `committedTime`: all of them, or the next `times`. The versions keep their `commitId`.
+		 *
+		 * `xp.omitCommitTimes(`id=${FRAGMENT}`)` makes XP send no time of a commit for the fragment.
+		 * `xp.omitCommitTimes('/content?', 1)` makes the next answer from `content` have none.
+		 */
+		omitCommitTimes: (urlPart: string, times = Infinity) => {
+			omissions.push({ urlPart, times });
+		},
 		/** Makes every request answer as usual again. */
 		recover: () => {
 			failures.length = 0;
+			omissions.length = 0;
 		},
 	};
 };

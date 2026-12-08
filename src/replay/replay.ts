@@ -45,7 +45,8 @@ export type ReplayOptions = {
 	/**
 	 * @default false
 	 * Whether a version that can't be fetched or rendered is left out, and shared content that XP can't return is not
-	 * followed. See `createPageReplayer()` and `createRenderTimeFinder()`.
+	 * followed. See `createPageReplayer()` and `createRenderTimeFinder()`. An answer from XP that lists a version without
+	 * the time of its commit stops the replay of the page also when this is true.
 	 */
 	skipFailedRenders?: boolean;
 	/**

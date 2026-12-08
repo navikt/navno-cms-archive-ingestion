@@ -88,6 +88,7 @@ const linesOfKind = (audit: { lines: AuditLine[] }, wanted: AuditLine['kind']): 
  * - XP and the frontend are the fake from `fakeXp()`, with the content that is given.
  * - The sink is a memory sink.
  * - The audit is a memory audit.
+ * - The replay and the client of XP log through `replayLogger()`, so a test can read what they logged.
  * - A request that fails is not sent again, so a test of a failure doesn't wait.
  *
  * @example
@@ -107,7 +108,14 @@ export const setUp = (contents: FakeContent[], fake?: Parameters<typeof fakeXp>[
 	const sink = createMemorySink();
 	const audit = memoryAudit();
 	const { logger, lines } = replayLogger();
-	const client = createXpClient({ origin: XP, renderUrl: RENDER, secret: SECRET, fetch: xp.fetch, retries: 0 });
+	const client = createXpClient({
+		origin: XP,
+		renderUrl: RENDER,
+		secret: SECRET,
+		fetch: xp.fetch,
+		retries: 0,
+		logger,
+	});
 
 	return {
 		xp,

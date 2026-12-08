@@ -259,9 +259,10 @@ SERVICE_SECRET=$(nais secret get nav-enonicxp-dev1 --environment dev-gcp --team 
 This replays the first five pages that XP in dev lists into the directory `captures/replay-dev`, and writes
 `captures/replay-dev/index.html`: a table of the pages, with a link to the latest snapshot of each. To start over,
 remove the directory. It runs on a machine on naisdevice: XP's services and the frontend's `/render-from-props` both
-answer there, and both check only the secret. XP has to run the branch `archive-replay-support` of nav-enonicxp. With
-the change that adds `committedTime` to its list of versions, XP sends the time each version was published. From an XP
-without it, a version that was not scheduled gets the time it was saved.
+answer there, and both check only the secret. XP has to run the branch `fix-attachment-replay` of nav-enonicxp, which
+has `archive-replay-support` in it and sends the time of the commit of each version (`committedTime`). The replay
+stops a page when XP lists a version without that time, so against an XP without the change it stops after the first
+10 pages. Each answer without the times is logged as a warning, `XP listed versions without the time of their commit`.
 
 Before the first page, the replay lists all the content of the layer in XP. That took 3 to 5 minutes for the `no` layer
 in dev, with or without `REPLAY_MAX_PAGES`. It logs `Listing the content of a layer in XP` after each answer from XP in

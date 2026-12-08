@@ -57,6 +57,26 @@ const start = (env: Record<string, string>) => {
 // Runs `node src/replay/run.ts` with the environment that is given, and resolves with its exit code when it has ended
 const run = (env: Record<string, string>): Promise<number | null> => start(env).exited;
 
+// Runs `node src/replay/run.ts` as `run()` does, with the warnings and the errors written as JSON, one line each, as on
+// Nais. Resolves with its exit code and the lines it wrote, each parsed.
+const runAndReadLog = async (env: Record<string, string>) => {
+	const child = spawn(process.execPath, ['src/replay/run.ts'], {
+		cwd: new URL('../..', import.meta.url),
+		env: { PATH: process.env.PATH, LOG_LEVEL: 'warn', NODE_ENV: 'production', ...env },
+		stdio: ['ignore', 'pipe', 'ignore'],
+	});
+	const chunks: Buffer[] = [];
+	child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+	// 'close' comes after the output has been read to the end, and 'exit' can come before
+	const [code] = (await once(child, 'close')) as [number | null];
+	const log = Buffer.concat(chunks)
+		.toString()
+		.split('\n')
+		.filter((line) => line !== '')
+		.map((line) => JSON.parse(line) as Record<string, unknown>);
+	return { code, log };
+};
+
 // The snapshots in a directory that the directory sink has stored in, each as `{ url, cause, number, capturedAt }`
 const snapshotsIn = async (dir: string) => {
 	const pageDirs = await readdir(join(dir, 'pages'));
@@ -285,4 +305,56 @@ test('`node src/replay/run.ts` stops at SIGTERM after the render it is on, store
 		{ kind: last?.kind, stopped: last?.stopped, failed: last?.failed, notStarted: last?.notStarted },
 		{ kind: 'run-ended', stopped: 'The process got SIGTERM', failed: 1, notStarted: 0 }
 	);
+});
+
+// The warnings are what there is to go on when XP sends no time of a commit, so the client of a run has to have the
+// logger of the run
+test('`node src/replay/run.ts` logs each answer from XP that lists versions without the time of their commit', async (t) => {
+	const xp = fakeXp(contents());
+	const origin = await serve(t, xp);
+	const dir = await mkdtemp(join(tmpdir(), 'replay-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	// The first answer for the page has no times. The second, a second later, has them.
+	xp.omitCommitTimes(`content?id=${PAGE}&locale=no`, 1);
+
+	const { code, log } = await runAndReadLog({
+		XP_ORIGIN: origin,
+		RENDER_URL: `${origin}/render-from-props`,
+		SERVICE_SECRET: SECRET,
+		PUBLIC_ORIGIN: 'https://www.nav.no',
+		ARCHIVE_DIR: dir,
+	});
+
+	assert.equal(code, 0);
+	assert.deepEqual(
+		log
+			.filter(({ content }) => content === `${PAGE}:no`)
+			.map(({ level, message, attempt, withoutCommitTime, versions }) => ({
+				level,
+				message,
+				attempt,
+				withoutCommitTime,
+				versions,
+			})),
+		[
+			{
+				level: 'warn',
+				message: 'XP listed versions without the time of their commit',
+				attempt: 1,
+				withoutCommitTime: 2,
+				versions: [
+					{ version: 'v2', commit: 'commit-v2', savedAt: '2026-03-01T00:00:00Z' },
+					{ version: 'v1', commit: 'commit-v1', savedAt: '2026-01-01T00:00:00Z' },
+				],
+			},
+			{
+				level: 'warn',
+				message: 'XP sent the time of every commit when it was asked again',
+				attempt: 2,
+				withoutCommitTime: undefined,
+				versions: undefined,
+			},
+		]
+	);
+	assert.equal((await snapshotsIn(dir)).length, 3);
 });

@@ -72,7 +72,8 @@ const schema = z
 		REPLAY_MAX_PAGES: z.coerce.number().int().positive().optional(),
 		// Whether a version is also rendered at each time that shared content it uses changed
 		REPLAY_SHARED_CONTENT: onOrOff('true'),
-		// Whether a version that can't be fetched or rendered is left out, so that the replay of its page goes on
+		// Whether a version that can't be fetched or rendered is left out, so that the replay of its page goes on. An
+		// answer from XP that lists a version without the time of its commit stops the replay of the page anyway.
 		REPLAY_SKIP_FAILED_RENDERS: onOrOff('false'),
 		// How many pages are replayed at the same time
 		REPLAY_CONCURRENCY: z.coerce.number().int().min(1).max(16).default(1),
