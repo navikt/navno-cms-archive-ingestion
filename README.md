@@ -393,6 +393,14 @@ curl -s -u "$OPEN_SEARCH_USERNAME:$OPEN_SEARCH_PASSWORD" -H 'content-type: appli
 A search returns as many lines as its `size`, and OpenSearch allows at most 10 000 in one search. A run with another
 `REPLAY_INDEX_PREFIX` has its audit in the index with that prefix, and a run without one in `ingestion-replay-audit-v1`.
 
+## Download the logs for a run
+
+1. `nais login`
+2. kubectx (set `dev-gcp`)
+3. kubens (set `navno`)
+4. `kubectl get jobs`
+5. `kubectl logs job/navno-cms-archive-replay-<RUN_NUMBER> --timestamps > my-replay.log`
+
 ## Delete the archive in dev
 
 This deletes every index of an archive in dev, so that the next run starts on an empty archive. Every snapshot, page,
