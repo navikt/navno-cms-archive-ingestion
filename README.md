@@ -401,6 +401,60 @@ A search returns as many lines as its `size`, and OpenSearch allows at most 10 0
 4. `kubectl get jobs`
 5. `kubectl logs job/navno-cms-archive-replay-<RUN_NUMBER> --timestamps > my-replay.log`
 
+## Download the audit log for a run
+
+1. Get credentials
+
+```bash
+   eval "$(nais opensearch credentials cms-archive-prototype --team navno --environment dev-gcp --permission READ --ttl 1d)"
+   OS="https://$OPEN_SEARCH_HOST:$OPEN_SEARCH_PORT"
+   AUTH="$OPEN_SEARCH_USERNAME:$OPEN_SEARCH_PASSWORD"
+   INDEX=replay-test-ingestion-replay-audit-v1
+```
+
+2. (Optional) Find the run you want if there have been multiple
+
+```bash
+   curl -s -u "$AUTH" -H 'content-type: application/json' "$OS/$INDEX/_search" \
+     -d '{"size":50,"sort":[{"run":"desc"}],"query":{"term":{"kind":"run-started"}}}' \
+     | jq -c '.hits.hits[]._source | {run, settings}'
+```
+
+3. Export:
+
+```bash
+   # or one run only:
+   # QUERY='{"term":{"run":"2026-12-04T06:00:00.000Z"}}'
+   QUERY='{"match_all":{}}'
+
+   page=$(curl -sS -u "$AUTH" -H 'content-type: application/json' "$OS/$INDEX/_search?scroll=2m" \
+     -d "{\"size\":5000,\"sort\":[\"_doc\"],\"query\":$QUERY}")
+   : > replay-audit.jsonl
+   while true; do
+     jq -e '.hits' >/dev/null <<<"$page" || { echo "OpenSearch: $page" >&2; break; }
+     [ "$(jq '.hits.hits | length' <<<"$page")" -gt 0 ] || break
+     jq -c '.hits.hits[]._source' <<<"$page" >> replay-audit.jsonl
+     page=$(curl -sS -u "$AUTH" -H 'content-type: application/json' "$OS/_search/scroll" \
+       -d "{\"scroll\":\"2m\",\"scroll_id\":$(jq '._scroll_id' <<<"$page")}")
+   done
+   curl -s -u "$AUTH" -X DELETE "$OS/_search/scroll/_all" >/dev/null
+
+   jq -s -c 'sort_by(.at)[]' replay-audit.jsonl > replay-audit.sorted.jsonl
+```
+
+4. (Optional) Check that every line is there:
+
+```bash
+   wc -l < replay-audit.jsonl
+   curl -s -u "$AUTH" -H 'content-type: application/json' "$OS/$INDEX/_count" -d "{\"query\":$QUERY}" | jq .count
+```
+
+5. Look at logs
+
+```bash
+   jq -c 'select(.kind == "left-out")' replay-audit.sorted.jsonl
+```
+
 ## Delete the archive in dev
 
 This deletes every index of an archive in dev, so that the next run starts on an empty archive. Every snapshot, page,
